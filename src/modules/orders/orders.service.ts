@@ -407,7 +407,15 @@ export const ordersService = {
     }
 
     if (orderStatus && orderStatus !== 'all') {
-      filter.orderStatus = orderStatus;
+      const statuses = String(orderStatus)
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (statuses.length > 1) {
+        filter.orderStatus = { $in: statuses };
+      } else if (statuses.length === 1) {
+        filter.orderStatus = statuses[0];
+      }
     }
 
     if (paymentStatus && paymentStatus !== 'all') {
