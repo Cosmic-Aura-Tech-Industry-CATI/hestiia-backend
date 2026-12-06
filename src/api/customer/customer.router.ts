@@ -9,8 +9,6 @@ import { reviewsService } from '../../modules/reviews/reviews.service.js';
 import { conversationsRouter } from '../../modules/conversations/index.js';
 import { invoicesService } from '../../modules/invoices/invoices.service.js';
 import { restaurantRouter } from '../../modules/restaurant/index.js';
-import { publicEventsRouter } from '../../modules/events/routes/event.routes.js';
-import { publicInquiryRouter } from '../../modules/events/routes/eventInquiry.routes.js';
 import wishlistRouter from '../../modules/wishlist/routes/wishlist.routes.js';
 import { cartRouter } from '../../modules/cart/index.js';
 import { customerGalleryRouter } from '../../modules/gallery/gallery.router.js';
@@ -117,11 +115,7 @@ router.post('/reviews', catchAsync(async (req: Request, res: Response) => {
   sendSuccess(res, { review }, 201, 'Review submitted for moderation');
 }));
 
-// 9. Events & Event Inquiries
-router.use('/events', publicEventsRouter);
-router.use('/event-inquiries', publicInquiryRouter);
-
-// 10. Guest Wishlist & Dining Tray Cart
+// 9. Guest Wishlist & Dining Tray Cart
 router.use('/wishlist', wishlistRouter);
 router.use('/cart', cartRouter);
 
