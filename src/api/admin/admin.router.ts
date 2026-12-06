@@ -17,8 +17,6 @@ import settingsRouter from '../../modules/settings/settings.router.js';
 import reportsRouter from '../../modules/reports/reports.router.js';
 import { uploadRouter } from '../../modules/upload/index.js';
 import analyticsRouter from '../../modules/analytics/routes/analytics.routes.js';
-import { adminEventsRouter } from '../../modules/events/routes/event.routes.js';
-import { adminInquiryRouter } from '../../modules/events/routes/eventInquiry.routes.js';
 import { auditRouter } from '../../modules/audit/index.js';
 import { tablesRouter } from '../../modules/tables/index.js';
 import { conversationsRouter } from '../../modules/conversations/index.js';
@@ -66,8 +64,6 @@ router.use('/settings', settingsRouter);
 router.use('/reports', reportsRouter);
 router.use('/analytics', analyticsRouter);
 router.use('/upload', uploadRouter);
-router.use('/events', adminEventsRouter);
-router.use('/event-inquiries', adminInquiryRouter);
 router.use('/audit', auditRouter);
 
 // Dining Room Tables Management
