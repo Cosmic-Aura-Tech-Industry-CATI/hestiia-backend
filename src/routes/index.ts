@@ -6,7 +6,7 @@ import staffRouter from '../api/staff/staff.router.js';
 import customerRouter from '../api/customer/customer.router.js';
 import webhooksRouter from '../api/webhooks/webhooks.router.js';
 
-// Modular Feature Routers for Canonical /api/<module> & /api/v1/<module> Endpoints
+// Modular Feature Routers for Canonical /api/v1/<module> Endpoints
 import authRouter from '../modules/auth/auth.router.js';
 import dashboardRouter from '../modules/dashboard/dashboard.router.js';
 import menuRouter from '../modules/menu/menu.router.js';
@@ -44,64 +44,59 @@ import { notificationsRouter } from '../modules/notifications/index.js';
 const mainRouter = Router();
 
 // ============================================================================
-// 1. PRIMARY ROLE-BASED & VERSIONED NAMESPACES
+// 1. PRIMARY ROLE-BASED V1 NAMESPACES
 // ============================================================================
 
 // Admin Management Portal (includes dedicated Admin Login: /api/v1/admin/auth/login)
 mainRouter.use('/api/v1/admin', adminRouter);
-mainRouter.use('/api/admin', adminRouter);
 
 // Staff Operations Portal (includes dedicated Staff Login: /api/v1/staff/auth/login)
 mainRouter.use('/api/v1/staff', staffRouter);
-mainRouter.use('/api/staff', staffRouter);
 
 // Customer Storefront & Public Operations
 mainRouter.use('/api/v1/customer', customerRouter);
-mainRouter.use('/api/customer', customerRouter);
 
 // External Payment Gateway Webhooks
 mainRouter.use('/api/v1/webhooks', webhooksRouter);
-mainRouter.use('/api/webhooks', webhooksRouter);
 
 // Central Authentication Router (/login, /admin/login, /staff/login, /refresh, /logout)
 mainRouter.use('/api/v1/auth', authRouter);
-mainRouter.use('/api/auth', authRouter);
 
 // ============================================================================
-// 2. DIRECT CANONICAL MODULE ROUTING (/api/<module> & /api/v1/<module>)
-// Single, non-duplicated mounting for clean, high-performance dispatching
+// 2. DIRECT CANONICAL MODULE ROUTING (/api/v1/<module>)
+// Single v1-only mounting for clean, non-duplicated dispatching
 // ============================================================================
-mainRouter.use(['/api/menu', '/api/v1/menu'], menuRouter);
-mainRouter.use(['/api/categories', '/api/v1/categories'], categoriesRouter);
-mainRouter.use(['/api/cart', '/api/v1/cart'], cartRouter);
-mainRouter.use(['/api/orders', '/api/v1/orders'], ordersRouter);
-mainRouter.use(['/api/bookings', '/api/v1/bookings'], bookingsRouter);
-mainRouter.use(['/api/tables', '/api/v1/tables'], tablesRouter);
-mainRouter.use(['/api/payments', '/api/v1/payments'], paymentsRouter);
-mainRouter.use(['/api/invoices', '/api/v1/invoices'], invoicesRouter);
-mainRouter.use(['/api/reviews', '/api/v1/reviews'], reviewsRouter);
-mainRouter.use(['/api/restaurant', '/api/v1/restaurant'], restaurantRouter);
-mainRouter.use(['/api/offers', '/api/v1/offers'], offersRouter);
-mainRouter.use(['/api/delivery', '/api/v1/delivery'], deliveryRouter);
-mainRouter.use(['/api/settings', '/api/v1/settings'], settingsRouter);
-mainRouter.use(['/api/dashboard', '/api/v1/dashboard'], dashboardRouter);
-mainRouter.use(['/api/reports', '/api/v1/reports'], reportsRouter);
-mainRouter.use(['/api/analytics', '/api/v1/analytics'], analyticsRouter);
-mainRouter.use(['/api/audit', '/api/v1/audit'], auditRouter);
-mainRouter.use(['/api/users', '/api/v1/users'], usersRouter);
-mainRouter.use(['/api/tax', '/api/v1/tax'], taxRouter);
-mainRouter.use(['/api/customers', '/api/v1/customers'], customersRouter);
-mainRouter.use(['/api/party', '/api/v1/party'], partyRouter);
-mainRouter.use(['/api/promotions', '/api/v1/promotions'], promotionsRouter);
-mainRouter.use(['/api/events', '/api/v1/events'], publicEventsRouter);
-mainRouter.use(['/api/event-inquiries', '/api/v1/event-inquiries'], publicInquiryRouter);
-mainRouter.use(['/api/wishlist', '/api/v1/wishlist'], wishlistRouter);
-mainRouter.use(['/api/gallery', '/api/v1/gallery'], customerGalleryRouter);
-mainRouter.use(['/api/contact', '/api/v1/contact'], contactRouter);
-mainRouter.use(['/api/conversations', '/api/v1/conversations'], conversationsRouter);
-mainRouter.use(['/api/loyalty', '/api/v1/loyalty'], loyaltyRouter);
-mainRouter.use(['/api/pricing', '/api/v1/pricing'], pricingRouter);
-mainRouter.use(['/api/notifications', '/api/v1/notifications'], notificationsRouter);
-mainRouter.use(['/api/upload', '/api/v1/upload'], uploadRouter);
+mainRouter.use('/api/v1/menu', menuRouter);
+mainRouter.use('/api/v1/categories', categoriesRouter);
+mainRouter.use('/api/v1/cart', cartRouter);
+mainRouter.use('/api/v1/orders', ordersRouter);
+mainRouter.use('/api/v1/bookings', bookingsRouter);
+mainRouter.use('/api/v1/tables', tablesRouter);
+mainRouter.use('/api/v1/payments', paymentsRouter);
+mainRouter.use('/api/v1/invoices', invoicesRouter);
+mainRouter.use('/api/v1/reviews', reviewsRouter);
+mainRouter.use('/api/v1/restaurant', restaurantRouter);
+mainRouter.use('/api/v1/offers', offersRouter);
+mainRouter.use('/api/v1/delivery', deliveryRouter);
+mainRouter.use('/api/v1/settings', settingsRouter);
+mainRouter.use('/api/v1/dashboard', dashboardRouter);
+mainRouter.use('/api/v1/reports', reportsRouter);
+mainRouter.use('/api/v1/analytics', analyticsRouter);
+mainRouter.use('/api/v1/audit', auditRouter);
+mainRouter.use('/api/v1/users', usersRouter);
+mainRouter.use('/api/v1/tax', taxRouter);
+mainRouter.use('/api/v1/customers', customersRouter);
+mainRouter.use('/api/v1/party', partyRouter);
+mainRouter.use('/api/v1/promotions', promotionsRouter);
+mainRouter.use('/api/v1/events', publicEventsRouter);
+mainRouter.use('/api/v1/event-inquiries', publicInquiryRouter);
+mainRouter.use('/api/v1/wishlist', wishlistRouter);
+mainRouter.use('/api/v1/gallery', customerGalleryRouter);
+mainRouter.use('/api/v1/contact', contactRouter);
+mainRouter.use('/api/v1/conversations', conversationsRouter);
+mainRouter.use('/api/v1/loyalty', loyaltyRouter);
+mainRouter.use('/api/v1/pricing', pricingRouter);
+mainRouter.use('/api/v1/notifications', notificationsRouter);
+mainRouter.use('/api/v1/upload', uploadRouter);
 
 export default mainRouter;
