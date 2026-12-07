@@ -19,7 +19,7 @@ const MediaSchema = new Schema<IMediaDocument>(
     format: { type: String, trim: true },
     uploaderType: { type: String, enum: ['admin', 'customer'], required: true },
     uploadedByAdmin: { type: String, trim: true },
-    guestId: { type: String, trim: true, index: true },
+    guestId: { type: String, trim: true },
     sectionId: { type: String, trim: true, index: true },
     mediaSource: { type: String, enum: ['official', 'customer'], required: true },
     moderationStatus: {
@@ -32,7 +32,6 @@ const MediaSchema = new Schema<IMediaDocument>(
       type: String,
       enum: ['draft', 'published', 'archived'],
       default: 'draft',
-      index: true,
     },
     visibility: {
       type: String,
@@ -59,6 +58,7 @@ const MediaSchema = new Schema<IMediaDocument>(
 );
 
 MediaSchema.index({ publicationStatus: 1, moderationStatus: 1, visibility: 1, displayOrder: 1 });
+MediaSchema.index({ mediaSource: 1, moderationStatus: 1, createdAt: -1 });
 MediaSchema.index({ guestId: 1, createdAt: -1 });
 
 export const Media =

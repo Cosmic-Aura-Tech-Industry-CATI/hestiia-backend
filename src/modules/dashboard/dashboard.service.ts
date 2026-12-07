@@ -7,6 +7,11 @@ import { PartyInquiry } from '../party/party.model.js';
 import { Booking } from '../bookings/booking.model.js';
 import { Contact } from '../contact/contact.model.js';
 import { Conversation } from '../conversations/conversation.model.js';
+import {
+  ANALYTICS_TIMEZONE,
+  getIstDateParts,
+  getIstDayBounds,
+} from '../analytics/utils/date-filter.util.js';
 import type {
   DashboardOverviewResponse,
   SalesTrendPoint,
@@ -19,22 +24,17 @@ export const dashboardService = {
    */
   async getOverview(): Promise<DashboardOverviewResponse> {
     const state = db.getState();
-    const today = new Date().toISOString().split('T')[0];
+    const istNow = getIstDateParts(new Date());
+    const today = `${istNow.year}-${String(istNow.month + 1).padStart(2, '0')}-${String(istNow.day).padStart(2, '0')}`;
 
     // 1. Direct MongoDB Atlas Aggregation
     if (mongoose.connection.readyState === 1) {
       try {
-        const startOfToday = new Date();
-        startOfToday.setHours(0, 0, 0, 0);
+        const startOfToday = getIstDayBounds(istNow.year, istNow.month, istNow.day).start;
+        const popularCutoff = getIstDayBounds(istNow.year, istNow.month, istNow.day - 30).start;
 
         const [
-          totalOrdersCount,
-          todayOrdersCount,
-          pendingOrdersCount,
-          activeOrdersCount,
-          completedOrdersCount,
-          todayPaidOrders,
-          allPaidOrders,
+          orderFacetResult,
           recentOrdersDocs,
           recentBookingsDocs,
           totalCustomersCount,
@@ -44,27 +44,47 @@ export const dashboardService = {
           pendingBookingsCount,
           pendingContactCount,
           unreadChatCount,
-          statusGroupResults,
           popularItemsAggregation,
         ] = await Promise.all([
-          Order.countDocuments(),
-          Order.countDocuments({ createdAt: { $gte: startOfToday } }),
-          Order.countDocuments({ orderStatus: 'pending' }),
-          Order.countDocuments({
-            orderStatus: { $in: ['confirmed', 'preparing', 'ready_for_pickup', 'out_for_delivery'] },
-          }),
-          Order.countDocuments({ orderStatus: 'completed' }),
-          // Database-level sums via atomic aggregation (zero document transfer over wire)
           Order.aggregate([
-            { $match: { createdAt: { $gte: startOfToday }, paymentStatus: 'paid' } },
-            { $group: { _id: null, total: { $sum: '$grandTotal' } } },
+            {
+              $facet: {
+                totals: [
+                  {
+                    $group: {
+                      _id: null,
+                      totalOrders: { $sum: 1 },
+                      totalVerifiedRevenue: {
+                        $sum: { $cond: [{ $eq: ['$paymentStatus', 'paid'] }, '$grandTotal', 0] },
+                      },
+                    },
+                  },
+                ],
+                todayStats: [
+                  { $match: { createdAt: { $gte: startOfToday } } },
+                  {
+                    $group: {
+                      _id: null,
+                      count: { $sum: 1 },
+                      revenue: {
+                        $sum: { $cond: [{ $eq: ['$paymentStatus', 'paid'] }, '$grandTotal', 0] },
+                      },
+                    },
+                  },
+                ],
+                statusCounts: [
+                  {
+                    $group: {
+                      _id: '$orderStatus',
+                      count: { $sum: 1 },
+                    },
+                  },
+                ],
+              },
+            },
           ]),
-          Order.aggregate([
-            { $match: { paymentStatus: 'paid' } },
-            { $group: { _id: null, total: { $sum: '$grandTotal' } } },
-          ]),
-          Order.find().sort({ createdAt: -1 }).limit(5).lean(),
-          Booking.find().sort({ createdAt: -1 }).limit(4).lean(),
+          Order.find().select('-guestId -idempotencyKey -__v').sort({ createdAt: -1 }).limit(5).lean(),
+          Booking.find().select('-__v').sort({ createdAt: -1 }).limit(4).lean(),
           Customer.countDocuments().catch(() => state.customers.length),
           MenuItem.countDocuments().catch(() => state.dishes.length),
           MenuItem.countDocuments({ available: false }).catch(() => 0),
@@ -72,17 +92,9 @@ export const dashboardService = {
           Booking.countDocuments({ status: { $in: ['new', 'contacted'] } }).catch(() => 0),
           Contact.countDocuments({ status: 'new' }).catch(() => 0),
           Conversation.countDocuments({ senderRole: 'customer', isRead: false }).catch(() => 0),
-          // Atomic aggregation for status distribution (eliminates sequential queries)
+          // Top 5 popular items over last 30 days (excluding cancelled orders)
           Order.aggregate([
-            {
-              $group: {
-                _id: '$orderStatus',
-                count: { $sum: 1 },
-              },
-            },
-          ]).catch(() => []),
-          // Top 5 popular items by quantity & revenue
-          Order.aggregate([
+            { $match: { orderStatus: { $ne: 'cancelled' }, createdAt: { $gte: popularCutoff } } },
             { $unwind: '$items' },
             {
               $group: {
@@ -106,14 +118,24 @@ export const dashboardService = {
           ]).catch(() => []),
         ]);
 
-        const todayRevenue = (todayPaidOrders as any[])?.[0]?.total || 0;
-        const totalVerifiedRevenue = (allPaidOrders as any[])?.[0]?.total || 0;
+        const facet = (orderFacetResult as any[])?.[0] || {};
+        const todayOrdersCount = facet.todayStats?.[0]?.count || 0;
+        const todayRevenue = facet.todayStats?.[0]?.revenue || 0;
+        const totalVerifiedRevenue = facet.totals?.[0]?.totalVerifiedRevenue || 0;
 
         // Map status aggregation counts
         const statusMap: Record<string, number> = {};
-        statusGroupResults.forEach((s: any) => {
+        (facet.statusCounts || []).forEach((s: any) => {
           if (s._id) statusMap[s._id] = s.count;
         });
+
+        const pendingOrdersCount = statusMap['pending'] || 0;
+        const activeOrdersCount =
+          (statusMap['confirmed'] || 0) +
+          (statusMap['preparing'] || 0) +
+          (statusMap['ready_for_pickup'] || 0) +
+          (statusMap['out_for_delivery'] || 0);
+        const completedOrdersCount = statusMap['completed'] || 0;
 
         const statusDistribution = [
           { name: 'Pending', count: statusMap['pending'] || pendingOrdersCount, color: '#F59E0B' },
@@ -285,26 +307,29 @@ export const dashboardService = {
   async getSalesTrend(days = 7): Promise<SalesTrendPoint[]> {
     const daysCount = Math.max(1, Math.min(90, days));
     const trendMap: Record<string, { date: string; revenue: number; orders: number }> = {};
+    const istNow = getIstDateParts(new Date());
 
     for (let i = daysCount - 1; i >= 0; i--) {
-      const d = new Date();
-      d.setDate(d.getDate() - i);
-      const dateStr = d.toISOString().split('T')[0];
-      const displayStr = d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+      const { start } = getIstDayBounds(istNow.year, istNow.month, istNow.day - i);
+      const dayParts = getIstDateParts(start);
+      const dateStr = `${dayParts.year}-${String(dayParts.month + 1).padStart(2, '0')}-${String(dayParts.day).padStart(2, '0')}`;
+      const displayStr = start.toLocaleDateString('en-US', {
+        month: 'short',
+        day: 'numeric',
+        timeZone: ANALYTICS_TIMEZONE,
+      });
       trendMap[dateStr] = { date: displayStr, revenue: 0, orders: 0 };
     }
 
     if (mongoose.connection.readyState === 1) {
       try {
-        const startDate = new Date();
-        startDate.setDate(startDate.getDate() - daysCount);
-        startDate.setHours(0, 0, 0, 0);
+        const startDate = getIstDayBounds(istNow.year, istNow.month, istNow.day - (daysCount - 1)).start;
 
         const salesByDay = await Order.aggregate([
           { $match: { createdAt: { $gte: startDate } } },
           {
             $group: {
-              _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } },
+              _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt', timezone: ANALYTICS_TIMEZONE } },
               orders: { $sum: 1 },
               revenue: {
                 $sum: {
@@ -328,10 +353,13 @@ export const dashboardService = {
       }
     }
 
-    // Fallback store
+    // Fallback store (IST bucket alignment)
     const state = db.getState();
     state.orders.forEach((o) => {
-      const orderDate = o.createdAt.split('T')[0];
+      const parsed = new Date(o.createdAt);
+      if (isNaN(parsed.getTime())) return;
+      const p = getIstDateParts(parsed);
+      const orderDate = `${p.year}-${String(p.month + 1).padStart(2, '0')}-${String(p.day).padStart(2, '0')}`;
       if (trendMap[orderDate]) {
         trendMap[orderDate].orders += 1;
         if (o.paymentStatus === 'paid') {
@@ -351,7 +379,10 @@ export const dashboardService = {
 
     if (mongoose.connection.readyState === 1) {
       try {
+        const istNow = getIstDateParts(new Date());
+        const cutoff = getIstDayBounds(istNow.year, istNow.month, istNow.day - 90).start;
         const topItems = await Order.aggregate([
+          { $match: { orderStatus: { $ne: 'cancelled' }, createdAt: { $gte: cutoff } } },
           { $unwind: '$items' },
           {
             $group: {
@@ -404,12 +435,14 @@ export const dashboardService = {
     if (mongoose.connection.readyState === 1) {
       try {
         const orders = await Order.find({ orderStatus: { $in: activeStatuses } })
+          .select('-guestId -idempotencyKey -__v')
           .sort({ createdAt: 1 })
           .lean();
 
         const now = Date.now();
         return orders.map((o: any) => ({
           ...o,
+          id: o._id ? String(o._id) : o.id,
           elapsedMinutes: Math.floor((now - new Date(o.createdAt).getTime()) / 60000),
         }));
       } catch (err: any) {
@@ -422,10 +455,13 @@ export const dashboardService = {
     return state.orders
       .filter((o) => activeStatuses.includes(o.orderStatus))
       .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime())
-      .map((o) => ({
-        ...o,
-        elapsedMinutes: Math.floor((now - new Date(o.createdAt).getTime()) / 60000),
-      }));
+      .map((o: any) => {
+        const { guestId: _gid, idempotencyKey: _ik, __v: _v, ...safeOrder } = o;
+        return {
+          ...safeOrder,
+          elapsedMinutes: Math.floor((now - new Date(o.createdAt).getTime()) / 60000),
+        };
+      });
   },
 };
 

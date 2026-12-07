@@ -27,7 +27,6 @@ export interface IEnrichedWishlistItem {
 }
 
 export interface IWishlistResponse {
-  guestId: string;
   totalItems: number;
   items: IEnrichedWishlistItem[];
   expiresAt: string | Date;

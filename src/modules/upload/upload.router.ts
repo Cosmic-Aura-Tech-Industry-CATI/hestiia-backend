@@ -5,13 +5,13 @@ import * as uploadController from './upload.controller.js';
 
 const router = Router();
 
-// Public / operational status check
+// Protected Admin routes (all upload & storage status endpoints require Admin role)
+router.use(protect, restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'));
+
+// Operational status check
 router.get('/status', uploadController.getStatus);
 
-// Protected routes (Staff / Managers / Superadmins)
-router.use(protect);
-
-// Single file upload (accepts field 'image' or 'file')
+// Single file upload (accepts field 'image')
 router.post('/', upload.single('image'), uploadController.uploadImage);
 router.post('/single', upload.single('image'), uploadController.uploadImage);
 
@@ -19,10 +19,10 @@ router.post('/single', upload.single('image'), uploadController.uploadImage);
 router.post('/multiple', upload.array('images', 10), uploadController.uploadMultiple);
 
 // Storage analytics
-router.get('/stats', restrictTo('SUPERADMIN', 'MANAGER'), uploadController.getStorageStats);
+router.get('/stats', uploadController.getStorageStats);
 
 // Delete uploaded asset
-router.delete('/:filename', restrictTo('SUPERADMIN', 'MANAGER'), uploadController.deleteUploadedFile);
+router.delete('/:filename', uploadController.deleteUploadedFile);
 
 export default router;
 export const uploadRouter = router;

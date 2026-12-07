@@ -13,6 +13,7 @@ export interface IUser {
   role: UserRole;
   status: UserStatus;
   tokenVersion: number;
+  refreshVersion?: number;
   lastLogin?: Date;
   createdAt?: Date;
   updatedAt?: Date;
@@ -27,6 +28,7 @@ export interface IUserDocument extends Document {
   role: UserRole;
   status: UserStatus;
   tokenVersion: number;
+  refreshVersion?: number;
   lastLogin?: Date;
   createdAt: Date;
   updatedAt: Date;

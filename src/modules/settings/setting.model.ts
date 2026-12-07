@@ -23,6 +23,23 @@ export interface ISettingDocument extends mongoose.Document {
   zomatoRating: string;
   socialInstagram: string;
   socialFacebook: string;
+  taxConfig?: {
+    sacCode?: string;
+    gstin?: string;
+    legalName?: string;
+    tradeName?: string;
+    stateCode?: string;
+    stateName?: string;
+  };
+  deliveryZones?: Array<{
+    id: string;
+    name: string;
+    pincodes: string[];
+    minOrderValue: number;
+    deliveryFee: number;
+    estimatedMinutes: number;
+    isActive: boolean;
+  }>;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -52,6 +69,14 @@ const settingSchema = new Schema<ISettingDocument>(
     zomatoRating: { type: String, default: '4.8' },
     socialInstagram: { type: String, default: 'https://instagram.com/hestiiarestaurant' },
     socialFacebook: { type: String, default: 'https://facebook.com/hestiiarestaurant' },
+    taxConfig: {
+      type: Schema.Types.Mixed,
+      default: undefined,
+    },
+    deliveryZones: {
+      type: [Schema.Types.Mixed],
+      default: undefined,
+    },
   },
   {
     timestamps: true,

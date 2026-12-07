@@ -1,6 +1,5 @@
-import { Router, Request, Response } from 'express';
+import { Router } from 'express';
 import { protect, restrictTo } from '../../middleware/auth.middleware.js';
-import authRouter from '../../modules/auth/auth.router.js';
 import dashboardRouter from '../../modules/dashboard/dashboard.router.js';
 import menuRouter from '../../modules/menu/menu.router.js';
 import categoriesRouter from '../../modules/categories/categories.router.js';
@@ -17,8 +16,6 @@ import settingsRouter from '../../modules/settings/settings.router.js';
 import reportsRouter from '../../modules/reports/reports.router.js';
 import { uploadRouter } from '../../modules/upload/index.js';
 import analyticsRouter from '../../modules/analytics/routes/analytics.routes.js';
-import { adminEventsRouter } from '../../modules/events/routes/event.routes.js';
-import { adminInquiryRouter } from '../../modules/events/routes/eventInquiry.routes.js';
 import { auditRouter } from '../../modules/audit/index.js';
 import { tablesRouter } from '../../modules/tables/index.js';
 import { conversationsRouter } from '../../modules/conversations/index.js';
@@ -32,8 +29,6 @@ import { staffRouter } from '../../modules/staff/index.js';
 import { taxRouter } from '../../modules/tax/index.js';
 import { usersRouter } from '../../modules/users/index.js';
 import { notificationsRouter } from '../../modules/notifications/index.js';
-import { catchAsync } from '../../shared/utils/index.js';
-import { sendSuccess } from '../../shared/responses/index.js';
 import * as authController from '../../modules/auth/auth.controller.js';
 
 const router = Router();
@@ -43,12 +38,17 @@ const router = Router();
 // ==========================================
 router.post('/auth/login', authController.adminLogin);
 router.post('/login', authController.adminLogin);
-router.use('/auth', authRouter);
+router.post('/auth/verify-otp', authController.adminVerifyOtp);
+router.post('/verify-otp', authController.adminVerifyOtp);
+router.post('/auth/resend-otp', authController.resendOtp);
+router.post('/auth/refresh', authController.refresh);
+router.post('/auth/logout', protect, authController.logout);
+router.get('/auth/me', protect, restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'), authController.getMe);
 
 // ==========================================
-// 2. PROTECTED ADMIN CORE (REQUIRES AUTH)
+// 2. PROTECTED ADMIN CORE (REQUIRES ADMIN TIER AUTH)
 // ==========================================
-router.use(protect);
+router.use(protect, restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'));
 
 router.use('/dashboard', dashboardRouter);
 router.use('/menu', menuRouter);
@@ -66,8 +66,6 @@ router.use('/settings', settingsRouter);
 router.use('/reports', reportsRouter);
 router.use('/analytics', analyticsRouter);
 router.use('/upload', uploadRouter);
-router.use('/events', adminEventsRouter);
-router.use('/event-inquiries', adminInquiryRouter);
 router.use('/audit', auditRouter);
 
 // Dining Room Tables Management

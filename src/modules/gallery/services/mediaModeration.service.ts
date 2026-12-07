@@ -3,6 +3,7 @@ import { db } from '../../../shared/config/db.js';
 import { AppError } from '../../../shared/utils/appError.js';
 import { Media } from '../models/media.model.js';
 import { MediaModeration } from '../models/mediaModeration.model.js';
+import { storageService } from './storage.service.js';
 import { IMedia, IMediaModeration, ModerationStatus, PublicationStatus, MediaVisibility } from '../interfaces/gallery.interface.js';
 
 export const mediaModerationService = {
@@ -22,17 +23,20 @@ export const mediaModerationService = {
 
     let media: IMedia | null = null;
     if (mongoose.connection.readyState === 1) {
-      try {
+      if (mongoose.Types.ObjectId.isValid(mediaId)) {
         const doc = await Media.findById(mediaId).lean();
-        if (doc) media = { ...doc, id: String(doc._id) } as any;
-      } catch {
-        // fallback
+        if (doc) {
+          const { _id, __v: _v, guestId: _gid, ...rest } = doc as any;
+          media = { ...rest, id: String(_id) } as any;
+        }
       }
-    }
-
-    if (!media) {
+    } else {
       const state = db.getState() as any;
-      media = (state.media || []).find((m: any) => m.id === mediaId || m._id === mediaId) || null;
+      const found = (state.media || []).find((m: any) => m.id === mediaId || m._id === mediaId) || null;
+      if (found) {
+        const { guestId: _gid, __v: _v, ...rest } = found;
+        media = rest as any;
+      }
     }
 
     if (!media) {
@@ -42,19 +46,29 @@ export const mediaModerationService = {
     let moderationStatus: ModerationStatus = 'pending';
     let publicationStatus: PublicationStatus = 'draft';
     let visibility: MediaVisibility = 'private';
+    let movedStorage: { imageUrl: string; publicId: string } | null = null;
 
     if (action === 'approved') {
       moderationStatus = 'approved';
       publicationStatus = 'published';
       visibility = 'public';
+      if (media.storageProvider === 'local' && media.publicId?.startsWith('quarantine_')) {
+        movedStorage = storageService.promoteFromQuarantine(media.publicId);
+      }
     } else if (action === 'rejected') {
       moderationStatus = 'rejected';
       publicationStatus = 'draft';
       visibility = 'private';
+      if (media.storageProvider === 'local' && media.publicId?.startsWith('local_')) {
+        movedStorage = storageService.moveToQuarantine(media.publicId);
+      }
     } else if (action === 'removed') {
       moderationStatus = 'removed';
       publicationStatus = 'archived';
       visibility = 'private';
+      if (media.storageProvider === 'local' && media.publicId?.startsWith('local_')) {
+        movedStorage = storageService.moveToQuarantine(media.publicId);
+      }
     }
 
     const now = new Date().toISOString();
@@ -63,6 +77,7 @@ export const mediaModerationService = {
       publicationStatus,
       visibility,
       rejectionReason: reason ? String(reason).trim() : '',
+      ...(movedStorage ? { imageUrl: movedStorage.imageUrl, publicId: movedStorage.publicId } : {}),
       updatedAt: now,
     };
 

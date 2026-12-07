@@ -1,58 +1,61 @@
 import { Router } from 'express';
-import { protect, restrictTo } from '../../shared/middlewares/auth.middleware.js';
+import { protect, optionalAuth, restrictTo } from '../../shared/middlewares/auth.middleware.js';
+import { guestIdentityMiddleware } from '../wishlist/middleware/guestIdentity.middleware.js';
 import * as controller from './delivery.controller.js';
 
 const router = Router();
 
-// 1. Public Endpoints
+// 1. Public Endpoints (Static routes first)
 router.get('/serviceability', controller.checkServiceability);
 router.post('/check', controller.checkServiceability);
 router.get('/zones', controller.getDeliveryZones);
 router.get('/status', controller.getStatus);
-router.get('/track/:orderNumber', controller.getDeliveryByOrder);
-router.get('/:orderNumber', controller.getDeliveryByOrder);
 
-// 2. Staff / Dispatcher Protected Endpoints
+// 2. Staff / Dispatcher Protected Static Endpoints (MUST appear before /:orderNumber)
 router.get(
   '/stats',
   protect,
-  restrictTo('SUPERADMIN', 'MANAGER', 'STAFF'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF'),
   controller.getDeliveryStats
 );
 
 router.get(
   '/',
   protect,
-  restrictTo('SUPERADMIN', 'MANAGER', 'STAFF'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF'),
   controller.getAllDeliveries
 );
+
+// 3. Verified Customer Tracking Routes (guest cookie/header, tracking token, or phone proof)
+router.get('/track/:orderNumber', optionalAuth, guestIdentityMiddleware, controller.getDeliveryByOrder);
+router.get('/:orderNumber', optionalAuth, guestIdentityMiddleware, controller.getDeliveryByOrder);
 
 router.post(
   '/:orderNumber/assign',
   protect,
-  restrictTo('SUPERADMIN', 'MANAGER', 'STAFF'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF'),
   controller.assignRider
 );
 
 router.patch(
   '/:orderNumber/status',
   protect,
-  restrictTo('SUPERADMIN', 'MANAGER', 'STAFF'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF'),
   controller.updateTrackingStatus
 );
 
 router.post(
   '/:orderNumber/verify-otp',
   protect,
-  restrictTo('SUPERADMIN', 'MANAGER', 'STAFF'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF'),
   controller.verifyDeliveryOtp
 );
 
-// 3. Manager / Superadmin Zone Configuration
+// 4. Admin Zone Configuration
 router.put(
   '/zones',
   protect,
-  restrictTo('SUPERADMIN', 'MANAGER'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'),
   controller.updateDeliveryZones
 );
 

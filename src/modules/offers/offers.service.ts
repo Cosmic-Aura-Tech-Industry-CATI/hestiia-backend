@@ -2,6 +2,34 @@ import mongoose from 'mongoose';
 import { Offer, type IOfferDocument } from './offer.model.js';
 import type { IOffer, OfferValidationResult } from './offer.interface.js';
 import { BadRequestError, NotFoundError } from '../../shared/errors/index.js';
+import { escapeRegex } from '../../shared/utils/index.js';
+
+function pickOfferFields(data: Partial<IOffer>): Partial<IOffer> {
+  const allowed: (keyof IOffer)[] = [
+    'code',
+    'title',
+    'description',
+    'discountType',
+    'discountValue',
+    'maxDiscountAmount',
+    'minOrderValue',
+    'applicableFulfillment',
+    'startDate',
+    'endDate',
+    'usageLimit',
+    'perUserLimit',
+    'displayOnBanner',
+    'bannerText',
+    'isActive',
+  ];
+  const out: Partial<IOffer> = {};
+  for (const key of allowed) {
+    if (data[key] !== undefined) {
+      (out as any)[key] = data[key];
+    }
+  }
+  return out;
+}
 
 // Pre-seeded standard restaurant promotional offers
 const initialOffers: IOffer[] = [
@@ -66,14 +94,30 @@ const initialOffers: IOffer[] = [
 
 let fallbackOffersStore: any[] = [...initialOffers.map((o) => ({ id: 'off_' + o.code.toLowerCase(), ...o }))];
 
+function formatPublicOffer(doc: any) {
+  if (!doc) return doc;
+  const {
+    _id,
+    __v: _v,
+    usedCount: _uc,
+    usageLimit: _ul,
+    perUserLimit: _pul,
+    ...rest
+  } = doc;
+  return {
+    ...rest,
+    id: _id ? String(_id) : rest.id,
+  };
+}
+
 export const offersService = {
   /**
    * Retrieve active public promotional offers for checkout & diner discovery
    */
   async getPublicOffers(): Promise<any[]> {
+    const now = new Date();
     if (mongoose.connection.readyState === 1) {
       try {
-        const now = new Date();
         const dbOffers = await Offer.find({
           isActive: true,
           $and: [
@@ -84,16 +128,27 @@ export const offersService = {
           .sort({ minOrderValue: 1 })
           .lean();
 
-        if (dbOffers && dbOffers.length > 0) return dbOffers;
+        if (dbOffers && dbOffers.length > 0) return dbOffers.map(formatPublicOffer);
 
         // Auto-seed Atlas if collection is empty
-        await Offer.insertMany(initialOffers).catch(() => {});
-        return initialOffers;
+        const totalExisting = await Offer.countDocuments();
+        if (totalExisting === 0) {
+          await Offer.insertMany(initialOffers).catch(() => {});
+          return initialOffers.map(formatPublicOffer);
+        }
+        return [];
       } catch (err: any) {
         console.warn(`[OffersService] Mongo getPublicOffers error: ${err?.message}`);
       }
     }
-    return fallbackOffersStore.filter((o) => o.isActive);
+    return fallbackOffersStore
+      .filter((o) => {
+        if (!o.isActive) return false;
+        if (o.startDate && new Date(o.startDate) > now) return false;
+        if (o.endDate && new Date(o.endDate) < now) return false;
+        return true;
+      })
+      .map(formatPublicOffer);
   },
 
   /**
@@ -123,16 +178,33 @@ export const offersService = {
           filter.isActive = query.isActive === 'true' || query.isActive === true;
         }
         if (query.search) {
-          const regex = new RegExp(query.search.trim(), 'i');
+          const regex = new RegExp(escapeRegex(String(query.search).trim()), 'i');
           filter.$or = [{ code: regex }, { title: regex }, { description: regex }];
         }
 
-        const [offers, total, activeCount, inactiveCount] = await Promise.all([
-          Offer.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
-          Offer.countDocuments(filter),
-          Offer.countDocuments({ isActive: true }),
-          Offer.countDocuments({ isActive: false }),
+        const [facet] = await Offer.aggregate([
+          {
+            $facet: {
+              offers: [
+                { $match: filter },
+                { $sort: { createdAt: -1 } },
+                { $skip: skip },
+                { $limit: limit },
+              ],
+              filteredCount: [{ $match: filter }, { $count: 'count' }],
+              activeCounts: [{ $group: { _id: '$isActive', count: { $sum: 1 } } }],
+            },
+          },
         ]);
+
+        const offers = facet?.offers || [];
+        const total = facet?.filteredCount?.[0]?.count ?? 0;
+        let activeCount = 0;
+        let inactiveCount = 0;
+        for (const row of facet?.activeCounts || []) {
+          if (row._id === true) activeCount = row.count;
+          else if (row._id === false) inactiveCount = row.count;
+        }
 
         return {
           offers,
@@ -142,7 +214,7 @@ export const offersService = {
             limit,
             totalPages: Math.ceil(total / limit) || 1,
           },
-          counts: { total, active: activeCount, inactive: inactiveCount },
+          counts: { total: activeCount + inactiveCount, active: activeCount, inactive: inactiveCount },
         };
       } catch (err: any) {
         console.warn(`[OffersService] Mongo getAdminOffers error: ${err?.message}`);
@@ -174,22 +246,38 @@ export const offersService = {
   },
 
   /**
-   * Get single offer by coupon code
+   * Get active public offer by coupon code
    */
   async getOfferByCode(code: string): Promise<any> {
     const cleanCode = String(code || '').trim().toUpperCase();
     if (!cleanCode) throw new BadRequestError('Coupon code is required');
 
+    const now = new Date();
     if (mongoose.connection.readyState === 1) {
       try {
-        const doc = await Offer.findOne({ code: cleanCode }).lean();
-        if (doc) return doc;
-      } catch {}
+        const doc = await Offer.findOne({
+          code: cleanCode,
+          isActive: true,
+          $and: [
+            { $or: [{ startDate: { $exists: false } }, { startDate: null }, { startDate: { $lte: now } }] },
+            { $or: [{ endDate: { $exists: false } }, { endDate: null }, { endDate: { $gte: now } }] },
+          ],
+        }).lean();
+        if (doc) return formatPublicOffer(doc);
+        throw new NotFoundError(`Offer code '${cleanCode}' not found`);
+      } catch (err: any) {
+        if (err instanceof NotFoundError) throw err;
+      }
     }
 
-    const memDoc = fallbackOffersStore.find((o) => o.code === cleanCode);
+    const memDoc = fallbackOffersStore.find((o) => {
+      if (o.code !== cleanCode || !o.isActive) return false;
+      if (o.startDate && new Date(o.startDate) > now) return false;
+      if (o.endDate && new Date(o.endDate) < now) return false;
+      return true;
+    });
     if (!memDoc) throw new NotFoundError(`Offer code '${cleanCode}' not found`);
-    return memDoc;
+    return formatPublicOffer(memDoc);
   },
 
   /**
@@ -271,7 +359,7 @@ export const offersService = {
       discountPaise,
       discountAmount,
       message: `Coupon '${cleanCode}' applied successfully! Savings of ₹${discountAmount.toFixed(2)}.`,
-      offer,
+      offer: formatPublicOffer(offer),
     };
   },
 
@@ -290,8 +378,9 @@ export const offersService = {
       throw new BadRequestError('Discount value must be greater than zero');
     }
 
+    const safeInput = pickOfferFields(offerData);
     const payload: Partial<IOffer> = {
-      ...offerData,
+      ...safeInput,
       code,
       title,
       discountType,
@@ -329,14 +418,19 @@ export const offersService = {
     const cleanId = String(id || '').trim();
     if (!cleanId) throw new BadRequestError('Offer ID is required');
 
-    if (updateData.code) {
-      updateData.code = updateData.code.trim().toUpperCase();
+    const safeUpdates = pickOfferFields(updateData);
+    if (safeUpdates.code) {
+      safeUpdates.code = String(safeUpdates.code).trim().toUpperCase();
     }
 
     let updatedDoc: any = null;
     if (mongoose.connection.readyState === 1 && mongoose.isValidObjectId(cleanId)) {
       try {
-        updatedDoc = await Offer.findByIdAndUpdate(cleanId, { $set: updateData }, { new: true }).lean();
+        updatedDoc = await Offer.findByIdAndUpdate(
+          cleanId,
+          { $set: safeUpdates },
+          { new: true, runValidators: true }
+        ).lean();
       } catch (err: any) {
         console.warn(`[OffersService] Mongo updateOffer error: ${err?.message}`);
       }
@@ -344,7 +438,7 @@ export const offersService = {
 
     const idx = fallbackOffersStore.findIndex((o) => o.id === cleanId || o.code === cleanId);
     if (idx !== -1) {
-      fallbackOffersStore[idx] = { ...fallbackOffersStore[idx], ...updateData, updatedAt: new Date().toISOString() };
+      fallbackOffersStore[idx] = { ...fallbackOffersStore[idx], ...safeUpdates, updatedAt: new Date().toISOString() };
       if (!updatedDoc) updatedDoc = fallbackOffersStore[idx];
     }
 
@@ -388,7 +482,18 @@ export const offersService = {
     if (!cleanCode) return;
 
     if (mongoose.connection.readyState === 1) {
-      await Offer.updateOne({ code: cleanCode }, { $inc: { usedCount: 1 } }).catch(() => {});
+      await Offer.updateOne(
+        {
+          code: cleanCode,
+          $or: [
+            { usageLimit: { $exists: false } },
+            { usageLimit: null },
+            { usageLimit: { $lte: 0 } },
+            { $expr: { $lt: ['$usedCount', '$usageLimit'] } },
+          ],
+        },
+        { $inc: { usedCount: 1 } }
+      ).catch(() => {});
     }
 
     const memDoc = fallbackOffersStore.find((o) => o.code === cleanCode);
@@ -401,16 +506,21 @@ export const offersService = {
   async getOffersStats(): Promise<any> {
     if (mongoose.connection.readyState === 1) {
       try {
-        const [total, active, totalRedemptions] = await Promise.all([
-          Offer.countDocuments(),
-          Offer.countDocuments({ isActive: true }),
-          Offer.aggregate([{ $group: { _id: null, total: { $sum: '$usedCount' } } }]),
+        const [summary] = await Offer.aggregate([
+          {
+            $group: {
+              _id: null,
+              totalOffers: { $sum: 1 },
+              activeOffers: { $sum: { $cond: ['$isActive', 1, 0] } },
+              totalRedemptions: { $sum: { $ifNull: ['$usedCount', 0] } },
+            },
+          },
         ]);
 
         return {
-          totalOffers: total,
-          activeOffers: active,
-          totalRedemptions: totalRedemptions[0]?.total || 0,
+          totalOffers: summary?.totalOffers || 0,
+          activeOffers: summary?.activeOffers || 0,
+          totalRedemptions: summary?.totalRedemptions || 0,
         };
       } catch {}
     }

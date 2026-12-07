@@ -1,6 +1,9 @@
 import mongoose from 'mongoose';
 import { db } from '../../shared/config/store.js';
+import { cache } from '../../config/redis.js';
 import { Setting } from '../settings/setting.model.js';
+
+const SETTINGS_CACHE_KEY = 'restaurant_settings_doc';
 import type {
   RestaurantDetails,
   RestaurantPublicProfile,
@@ -67,13 +70,19 @@ export const restaurantService = {
    */
   async getInfo(): Promise<RestaurantDetails> {
     if (mongoose.connection.readyState === 1) {
+      const cached = await cache.get(SETTINGS_CACHE_KEY);
+      if (cached) return cached as unknown as RestaurantDetails;
+
       try {
         let setting = await Setting.findOne().lean();
         if (!setting) {
           const defaultData = db.getState().settings;
           setting = (await Setting.create(defaultData)).toJSON() as any;
         }
-        if (setting) return setting as unknown as RestaurantDetails;
+        if (setting) {
+          await cache.set(SETTINGS_CACHE_KEY, setting, 60);
+          return setting as unknown as RestaurantDetails;
+        }
       } catch { }
     }
     return db.getState().settings as unknown as RestaurantDetails;
@@ -150,7 +159,34 @@ export const restaurantService = {
    * Update restaurant profile, branding, contacts, and tax/delivery configuration
    */
   async updateInfo(updates: RestaurantUpdatePayload, username = 'admin'): Promise<RestaurantDetails> {
-    const cleanUpdates: any = { ...updates };
+    const allowedKeys: (keyof RestaurantUpdatePayload)[] = [
+      'restaurantName',
+      'tagline',
+      'eyebrow',
+      'description',
+      'address',
+      'phone',
+      'whatsapp',
+      'email',
+      'openingHours',
+      'timezone',
+      'currency',
+      'currencySymbol',
+      'taxRatePercent',
+      'deliveryFee',
+      'minOrderValue',
+      'orderAcceptanceEnabled',
+      'tableReservationEnabled',
+      'zomatoRating',
+      'socialInstagram',
+      'socialFacebook',
+    ];
+    const cleanUpdates: any = {};
+    for (const key of allowedKeys) {
+      if ((updates as any)?.[key] !== undefined) {
+        cleanUpdates[key] = (updates as any)[key];
+      }
+    }
 
     if (cleanUpdates.taxRatePercent !== undefined) {
       cleanUpdates.taxRatePercent = Number(cleanUpdates.taxRatePercent);
@@ -178,6 +214,8 @@ export const restaurantService = {
         ).lean();
       } catch { }
     }
+    await cache.del(SETTINGS_CACHE_KEY);
+    await cache.del('delivery_zones_list');
 
     let updated: any = updatedDoc;
     db.updateState((s) => {

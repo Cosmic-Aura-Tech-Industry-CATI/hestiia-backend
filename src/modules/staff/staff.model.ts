@@ -21,7 +21,6 @@ const staffMemberSchema = new Schema<IStaffMemberDocument>(
       unique: true,
       trim: true,
       uppercase: true,
-      index: true,
     },
     name: {
       type: String,
@@ -36,7 +35,6 @@ const staffMemberSchema = new Schema<IStaffMemberDocument>(
       trim: true,
       lowercase: true,
       match: [/^\S+@\S+\.\S+$/, 'Please provide a valid email address'],
-      index: true,
     },
     phone: {
       type: String,
@@ -56,12 +54,10 @@ const staffMemberSchema = new Schema<IStaffMemberDocument>(
       enum: ['kitchen', 'front_of_house', 'logistics', 'management'],
       default: 'kitchen',
       required: true,
-      index: true,
     },
     branchId: {
       type: String,
       default: 'branch_shyam_nagar',
-      index: true,
     },
     status: {
       type: String,
@@ -114,12 +110,10 @@ const staffShiftSchema = new Schema<IStaffShiftDocument>(
       required: [true, 'Shift number is required'],
       unique: true,
       trim: true,
-      index: true,
     },
     staffId: {
       type: String,
       required: [true, 'Staff ID is required'],
-      index: true,
     },
     staffName: {
       type: String,
@@ -139,7 +133,6 @@ const staffShiftSchema = new Schema<IStaffShiftDocument>(
     branchId: {
       type: String,
       default: 'branch_shyam_nagar',
-      index: true,
     },
     shiftType: {
       type: String,

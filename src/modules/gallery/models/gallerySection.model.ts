@@ -7,10 +7,10 @@ const GallerySectionSchema = new Schema<IGallerySectionDocument>(
   {
     name: { type: String, required: true, trim: true },
     description: { type: String, trim: true, default: '' },
-    slug: { type: String, required: true, unique: true, trim: true, lowercase: true, index: true },
+    slug: { type: String, required: true, unique: true, trim: true, lowercase: true },
     displayOrder: { type: Number, default: 0 },
-    isActive: { type: Boolean, default: true, index: true },
-    isPublic: { type: Boolean, default: true, index: true },
+    isActive: { type: Boolean, default: true },
+    isPublic: { type: Boolean, default: true },
   },
   {
     timestamps: true,

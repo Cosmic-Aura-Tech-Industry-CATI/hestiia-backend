@@ -1,11 +1,63 @@
 import mongoose from 'mongoose';
 import { Cart, type ICartDocument } from './cart.model.js';
 import { MenuItem } from '../menu/menu.model.js';
+import { Offer } from '../offers/offer.model.js';
 import { Promotion } from '../promotions/promotion.model.js';
 import { offersService } from '../offers/offers.service.js';
 import { restaurantService } from '../restaurant/restaurant.service.js';
 import { AppError } from '../../shared/utils/appError.js';
+import { escapeRegex } from '../../shared/utils/index.js';
 import type { ICartItem } from './cart.interface.js';
+
+async function resolveDiscountPaiseForCart(
+  cleanCode: string,
+  subtotalPaise: number,
+  fulfillmentType: string,
+  throwOnInvalid: boolean
+): Promise<number> {
+  if (!cleanCode || subtotalPaise <= 0) return 0;
+
+  let offerExists = false;
+  if (mongoose.connection.readyState === 1) {
+    offerExists = Boolean(await Offer.exists({ code: cleanCode }));
+  }
+
+  try {
+    const offerResult = await offersService.validateAndCalculateDiscount(
+      cleanCode,
+      subtotalPaise,
+      fulfillmentType
+    );
+    return offerResult.discountPaise;
+  } catch (err: any) {
+    // If coupon exists in Offer collection, preserve its real validation error (expired / min order / usage limit)
+    if (offerExists) {
+      if (throwOnInvalid) throw err;
+      return 0;
+    }
+
+    const escaped = escapeRegex(cleanCode);
+    const promo = await Promotion.findOne({
+      $or: [
+        { badge: { $regex: new RegExp(`^${escaped}$`, 'i') } },
+        { title: { $regex: new RegExp(`^${escaped}$`, 'i') } },
+      ],
+      isActive: true,
+    }).lean();
+
+    if (promo && promo.originalPrice && promo.originalPrice > promo.price) {
+      return Math.min(subtotalPaise, Math.round((promo.originalPrice - promo.price) * 100));
+    }
+    if (cleanCode === 'WELCOME10') {
+      return Math.round((subtotalPaise * 10) / 100);
+    }
+
+    if (throwOnInvalid) {
+      throw new AppError(err?.message || `Coupon code '${cleanCode}' is invalid or expired.`, 400);
+    }
+    return 0;
+  }
+}
 
 export const cartService = {
   async getStatus() {
@@ -47,11 +99,28 @@ export const cartService = {
     cart.deliveryInPaise = deliveryInPaise;
     cart.deliveryCharge = deliveryInPaise / 100;
 
-    // Discount
-    const discountInPaise = cart.discountInPaise || 0;
+    // Revalidate coupon whenever cart contents or fulfillment change
+    let discountInPaise = 0;
+    if (cart.appliedCoupon) {
+      discountInPaise = await resolveDiscountPaiseForCart(
+        cart.appliedCoupon,
+        calculatedSubtotalPaise,
+        cart.fulfillmentType,
+        false
+      );
+      if (discountInPaise === 0) {
+        cart.appliedCoupon = '';
+      }
+    }
+    cart.discountInPaise = discountInPaise;
     cart.discountAmount = discountInPaise / 100;
 
-    const grandTotalPaise = Math.max(0, calculatedSubtotalPaise + taxInPaise + deliveryInPaise - discountInPaise);
+    // Reset tax calculation on discounted taxable subtotal
+    const taxablePaise = Math.max(0, calculatedSubtotalPaise - discountInPaise);
+    cart.taxInPaise = Math.round((taxablePaise * taxRatePercent) / 100);
+    cart.taxAmount = cart.taxInPaise / 100;
+
+    const grandTotalPaise = Math.max(0, taxablePaise + cart.taxInPaise + deliveryInPaise);
     cart.grandTotalInPaise = grandTotalPaise;
     cart.grandTotal = grandTotalPaise / 100;
 
@@ -108,10 +177,16 @@ export const cartService = {
         if (d.slug) dishMap.set(d.slug.toLowerCase(), d);
       }
 
+      const validItems: typeof cart.items = [];
       for (const item of cart.items) {
         const dish = dishMap.get(item.dishId) || dishMap.get(item.dishId.toLowerCase());
+        if (!dish || !dish.available) {
+          if (mongoose.connection.readyState === 1) {
+            modified = true;
+            continue;
+          }
+        }
         if (dish) {
-          // Sync dish details in case admin updated price or image
           if (dish.price !== item.price) {
             item.price = dish.price;
             item.priceInPaise = Math.round(dish.price * 100);
@@ -126,6 +201,11 @@ export const cartService = {
             modified = true;
           }
         }
+        validItems.push(item);
+      }
+
+      if (modified) {
+        cart.items = validItems;
       }
 
       await this.recalculateCartTotals(cart);
@@ -149,7 +229,11 @@ export const cartService = {
       throw new AppError('Dish identifier is required to add item to cart.', 400);
     }
 
-    const addQty = Math.max(1, parseInt(String(quantity), 10) || 1);
+    const rawQty = quantity !== undefined ? Number(quantity) : 1;
+    if (!Number.isFinite(rawQty) || rawQty < 1 || rawQty > 99) {
+      throw new AppError('Quantity must be a valid number between 1 and 99.', 400);
+    }
+    const addQty = Math.floor(rawQty);
 
     // 1. Verify dish in active MenuItem collection
     let dish: any = null;
@@ -160,7 +244,7 @@ export const cartService = {
       dish = await MenuItem.findOne({
         $or: [
           { slug: dishId },
-          { name: { $regex: new RegExp(`^${dishId.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&')}$`, 'i') } },
+          { name: { $regex: new RegExp(`^${escapeRegex(dishId)}$`, 'i') } },
         ],
       }).lean();
     }
@@ -236,10 +320,17 @@ export const cartService = {
     }
 
     if (updates.quantity !== undefined) {
-      const newQty = parseInt(String(updates.quantity), 10);
+      const parsedQty = Number(updates.quantity);
+      if (!Number.isFinite(parsedQty)) {
+        throw new AppError('Quantity must be a valid integer.', 400);
+      }
+      const newQty = Math.floor(parsedQty);
       if (newQty <= 0) {
         cart.items.splice(itemIndex, 1);
       } else {
+        if (newQty > 99) {
+          throw new AppError('Maximum item quantity is 99.', 400);
+        }
         cart.items[itemIndex].quantity = newQty;
       }
     }
@@ -334,32 +425,12 @@ export const cartService = {
       throw new AppError('Your tray is empty. Add dishes before applying promotional offers.', 400);
     }
 
-    let discountPaise = 0;
-    try {
-      const offerResult = await offersService.validateAndCalculateDiscount(
-        cleanCode,
-        cart.subtotalInPaise,
-        cart.fulfillmentType
-      );
-      discountPaise = offerResult.discountPaise;
-    } catch {
-      // Fallback check promotions in MongoDB Atlas
-      const promo = await Promotion.findOne({
-        $or: [
-          { badge: { $regex: new RegExp(`^${cleanCode}$`, 'i') } },
-          { title: { $regex: new RegExp(`^${cleanCode}$`, 'i') } },
-        ],
-        isActive: true,
-      }).lean();
-
-      if (promo && promo.originalPrice && promo.originalPrice > promo.price) {
-        discountPaise = Math.round((promo.originalPrice - promo.price) * 100);
-      } else if (cleanCode === 'WELCOME10') {
-        discountPaise = Math.round((cart.subtotalInPaise * 10) / 100);
-      } else {
-        throw new AppError(`Coupon code '${cleanCode}' is invalid or expired.`, 400);
-      }
-    }
+    const discountPaise = await resolveDiscountPaiseForCart(
+      cleanCode,
+      cart.subtotalInPaise,
+      cart.fulfillmentType,
+      true
+    );
 
     cart.appliedCoupon = cleanCode;
     cart.discountInPaise = discountPaise;

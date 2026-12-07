@@ -26,7 +26,6 @@ export class OtpService implements IOtpService {
     maskedEmail: string;
     expiresInSeconds: number;
     message: string;
-    devOtp?: string;
   }> {
     const normalizedEmail = email.toLowerCase().trim();
 
@@ -59,7 +58,7 @@ export class OtpService implements IOtpService {
       throw new AppError('Unable to generate authentication code. Database error.', 500);
     }
 
-    // 4. Dispatch OTP via Resend email service
+    // 4. Dispatch OTP via Resend email service (never leak OTP via API response)
     try {
       await emailService.sendOtpEmail({
         to: normalizedEmail,
@@ -77,17 +76,41 @@ export class OtpService implements IOtpService {
     }
 
     const masked = maskEmail(normalizedEmail);
-    if (process.env.NODE_ENV !== 'production') {
-      console.log(`[OTP] Development verification code for ${masked}: ${plainOtp}`);
-    }
 
     return {
       otpSessionId: createdRecordId || `otp_${Date.now()}`,
       maskedEmail: masked,
       expiresInSeconds: 600,
       message: `A 6-digit verification code has been dispatched to ${masked}.`,
-      devOtp: process.env.NODE_ENV !== 'production' ? plainOtp : undefined,
     };
+  }
+
+  async resolveEmailBySessionId(otpSessionId: string): Promise<string | null> {
+    if (!otpSessionId || !this.otpRepo.findOtpById) return null;
+    const record = await this.otpRepo.findOtpById(otpSessionId.trim());
+    return record?.email || null;
+  }
+
+  async hasActiveLoginSession(
+    email: string,
+    otpSessionId?: string,
+    requireSessionIdMatch = false
+  ): Promise<boolean> {
+    const normalizedEmail = email.toLowerCase().trim();
+    if (otpSessionId && this.otpRepo.findOtpById) {
+      const byId = await this.otpRepo.findOtpById(otpSessionId.trim());
+      if (byId && byId.email === normalizedEmail && byId.otpType === 'LOGIN_2FA' && !byId.isExpired()) {
+        return true;
+      }
+      if (requireSessionIdMatch) {
+        return false;
+      }
+    }
+    if (requireSessionIdMatch) {
+      return false;
+    }
+    const existing = await this.otpRepo.findOtpRecord(normalizedEmail, 'LOGIN_2FA');
+    return Boolean(existing && !existing.isExpired());
   }
 
   async verifyOtp(email: string, otpCode: string, otpType: OtpType): Promise<boolean> {
@@ -98,29 +121,35 @@ export class OtpService implements IOtpService {
     const normalizedEmail = email.toLowerCase().trim();
     const cleanCode = otpCode.trim();
 
-    // 1. Retrieve the latest OTP document from MongoDB
+    // 1. Retrieve the latest OTP document
     const otpRecord = await this.otpRepo.findOtpRecord(normalizedEmail, otpType);
 
     if (!otpRecord) {
-      throw new AppError('Invalid or expired OTP. Please request a new verification code.', 400);
+      throw new AppError('Invalid or expired verification code. Please sign in again.', 400);
     }
 
-    // 2. Check if expired
+    // 2. Enforce attempt limit BEFORE checking code
+    if (otpRecord.attempts >= 5) {
+      await this.otpRepo.deleteOtpById(String(otpRecord._id));
+      throw new AppError('Too many incorrect OTP attempts. Please request a new verification code.', 429);
+    }
+
+    // 3. Check if expired
     if (otpRecord.isExpired()) {
       await this.otpRepo.deleteOtpById(String(otpRecord._id));
-      throw new AppError('Verification code has expired. Please request a new code.', 400);
+      throw new AppError('Invalid or expired verification code. Please sign in again.', 400);
     }
 
-    // 3. Compare candidate code with hashed code
+    // 4. Compare candidate code with hashed code
     const isMatch = await otpRecord.compareOtp(cleanCode);
 
     if (!isMatch) {
       await otpRecord.incrementAttempts();
-      const remaining = 5 - otpRecord.attempts;
+      const remaining = Math.max(0, 5 - otpRecord.attempts);
       throw new AppError(`Incorrect verification code. ${remaining} attempt(s) remaining.`, 400);
     }
 
-    // 4. Mark verified and delete OTP document to prevent replay attacks
+    // 5. Mark verified and delete OTP document to prevent replay attacks
     await this.otpRepo.deleteOtpById(String(otpRecord._id));
 
     return true;

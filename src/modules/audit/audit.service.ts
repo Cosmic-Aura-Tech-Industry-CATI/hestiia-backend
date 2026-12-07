@@ -1,6 +1,8 @@
 import mongoose from 'mongoose';
 import { db } from '../../shared/config/store.js';
 import { AuditLog, type IAuditLogDocument } from './audit.model.js';
+import { AppError } from '../../shared/utils/appError.js';
+import { escapeRegex } from '../../shared/utils/index.js';
 
 export const auditService = {
   async getStatus() {
@@ -9,8 +11,8 @@ export const auditService = {
 
   async getAuditLogs(query: any) {
     const { search, action, user, startDate, endDate, page = '1', limit = '50' } = query;
-    const pageNum = parseInt(String(page), 10) || 1;
-    const limitNum = parseInt(String(limit), 10) || 50;
+    const pageNum = Math.max(1, parseInt(String(page), 10) || 1);
+    const limitNum = Math.min(100, Math.max(1, parseInt(String(limit), 10) || 50));
 
     // 1. Direct MongoDB Atlas Query
     if (mongoose.connection.readyState === 1) {
@@ -20,15 +22,22 @@ export const auditService = {
           filter.action = action;
         }
         if (user && user !== 'all') {
-          filter.user = { $regex: String(user).trim(), $options: 'i' };
+          filter.user = { $regex: escapeRegex(String(user).trim()), $options: 'i' };
         }
         if (startDate || endDate) {
           filter.timestamp = {};
-          if (startDate) filter.timestamp.$gte = new Date(startDate);
-          if (endDate) filter.timestamp.$lte = new Date(endDate);
+          if (startDate) {
+            const sd = new Date(String(startDate));
+            if (!isNaN(sd.getTime())) filter.timestamp.$gte = sd;
+          }
+          if (endDate) {
+            const ed = new Date(String(endDate));
+            if (!isNaN(ed.getTime())) filter.timestamp.$lte = ed;
+          }
+          if (Object.keys(filter.timestamp).length === 0) delete filter.timestamp;
         }
         if (search && String(search).trim()) {
-          const q = String(search).trim();
+          const q = escapeRegex(String(search).trim());
           filter.$or = [
             { action: { $regex: q, $options: 'i' } },
             { user: { $regex: q, $options: 'i' } },
@@ -46,14 +55,12 @@ export const auditService = {
             .lean(),
         ]);
 
-        if (total > 0 || !search) {
-          return {
-            total,
-            page: pageNum,
-            totalPages: Math.ceil(total / limitNum) || 1,
-            logs,
-          };
-        }
+        return {
+          total,
+          page: pageNum,
+          totalPages: Math.ceil(total / limitNum) || 1,
+          logs,
+        };
       } catch (err: any) {
         console.warn(`[AuditService] MongoDB query failed, falling back to local store: ${err?.message}`);
       }
@@ -141,8 +148,13 @@ export const auditService = {
   },
 
   async clearOldLogs(daysToKeep = 90) {
+    const parsedDays = Math.floor(Number(daysToKeep));
+    if (!Number.isFinite(parsedDays) || parsedDays < 1) {
+      throw new AppError('daysToKeep must be a positive integer of at least 1 day.', 400);
+    }
+
     const cutoff = new Date();
-    cutoff.setDate(cutoff.getDate() - Number(daysToKeep));
+    cutoff.setDate(cutoff.getDate() - parsedDays);
 
     let deletedCount = 0;
     if (mongoose.connection.readyState === 1) {

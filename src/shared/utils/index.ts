@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { Request, Response, NextFunction } from 'express';
 
 export type AsyncRequestHandler = (req: Request, res: Response, next: NextFunction) => Promise<any> | any;
@@ -17,6 +18,10 @@ export function slugify(text: string): string {
     .replace(/^-+|-+$/g, '');
 }
 
+export function escapeRegex(text: string): string {
+  return String(text || '').replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&');
+}
+
 export function generateId(prefix = 'id'): string {
-  return `${prefix}_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+  return `${prefix}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
 }

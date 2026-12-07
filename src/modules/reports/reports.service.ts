@@ -2,6 +2,8 @@ import mongoose from 'mongoose';
 import { db } from '../../shared/config/db.js';
 import { Order } from '../orders/order.model.js';
 import { Customer } from '../customers/customer.model.js';
+import { taxService } from '../tax/tax.service.js';
+import { getIstDateParts, getIstDayBounds } from '../analytics/utils/date-filter.util.js';
 import type {
   SalesAnalyticsResponse,
   TaxReportResponse,
@@ -29,7 +31,8 @@ export const reportsService = {
     if (customStart) {
       start = new Date(customStart);
     } else if (period === 'today') {
-      start.setHours(0, 0, 0, 0);
+      const istNow = getIstDateParts(end);
+      start = getIstDayBounds(istNow.year, istNow.month, istNow.day).start;
     } else if (period === '7days') {
       start.setDate(end.getDate() - 7);
     } else if (period === '90days') {
@@ -57,6 +60,7 @@ export const reportsService = {
     const endIso = endDate.toISOString();
 
     let filteredOrders: any[] = [];
+    let queriedMongo = false;
     if (mongoose.connection.readyState === 1) {
       try {
         filteredOrders = await Order.find({
@@ -64,12 +68,13 @@ export const reportsService = {
         })
           .select('grandTotal taxAmount deliveryCharge discountAmount paymentStatus fulfillmentType paymentMethod items createdAt')
           .lean();
+        queriedMongo = true;
       } catch (err: any) {
         console.warn(`[ReportsService] Mongo getAnalytics error: ${err?.message}`);
       }
     }
 
-    if (filteredOrders.length === 0) {
+    if (!queriedMongo) {
       const state = db.getState();
       filteredOrders = state.orders.filter(
         (o) => o.createdAt >= startIso && o.createdAt <= endIso
@@ -94,7 +99,6 @@ export const reportsService = {
     };
 
     const paymentBreakdown = {
-      online: filteredOrders.filter((o) => o.paymentMethod === 'online').length,
       upi: filteredOrders.filter((o) => o.paymentMethod === 'upi').length,
       cod: filteredOrders.filter((o) => o.paymentMethod === 'cod').length,
     };
@@ -166,27 +170,15 @@ export const reportsService = {
    * Export complete order registry to CSV
    */
   async exportOrdersCsv(customStart?: string, customEnd?: string): Promise<string> {
-    let orders: any[] = [];
     const filter: any = {};
     if (customStart || customEnd) {
       filter.createdAt = {};
       if (customStart) filter.createdAt.$gte = new Date(customStart);
-      if (customEnd) filter.createdAt.$lte = new Date(customEnd);
-    }
-
-    if (mongoose.connection.readyState === 1) {
-      try {
-        orders = await Order.find(filter)
-          .sort({ createdAt: -1 })
-          .select('orderNumber createdAt customerName customerPhone fulfillmentType grandTotal subtotal taxAmount deliveryCharge discountAmount paymentMethod paymentStatus orderStatus items')
-          .lean();
-      } catch (err: any) {
-        console.warn(`[ReportsService] Mongo exportOrdersCsv error: ${err?.message}`);
+      if (customEnd) {
+        filter.createdAt.$lte = customEnd.includes('T')
+          ? new Date(customEnd)
+          : new Date(`${customEnd}T23:59:59.999Z`);
       }
-    }
-
-    if (orders.length === 0) {
-      orders = db.getState().orders;
     }
 
     const headers = [
@@ -206,7 +198,7 @@ export const reportsService = {
       'Items',
     ];
 
-    const rows = orders.map((o: any) => {
+    const formatOrderRow = (o: any): string => {
       const itemsSummary = (o.items || []).map((i: any) => `${i.name} (x${i.quantity})`).join('; ');
       const dateStr = o.createdAt
         ? new Date(o.createdAt).toISOString().replace('T', ' ').substring(0, 19)
@@ -227,29 +219,38 @@ export const reportsService = {
         escapeCsv((o.orderStatus || 'pending').toUpperCase()),
         escapeCsv(itemsSummary),
       ].join(',');
+    };
+
+    if (mongoose.connection.readyState === 1) {
+      try {
+        const rows: string[] = [];
+        const cursor = Order.find(filter)
+          .sort({ createdAt: -1 })
+          .select('orderNumber createdAt customerName customerPhone fulfillmentType grandTotal subtotal taxAmount deliveryCharge discountAmount paymentMethod paymentStatus orderStatus items')
+          .lean()
+          .cursor();
+        for await (const o of cursor as any) {
+          rows.push(formatOrderRow(o));
+        }
+        return [headers.join(','), ...rows].join('\r\n');
+      } catch (err: any) {
+        console.warn(`[ReportsService] Mongo exportOrdersCsv error: ${err?.message}`);
+      }
+    }
+
+    const orders = db.getState().orders.filter((o) => {
+      if (filter.createdAt?.$gte && new Date(o.createdAt) < filter.createdAt.$gte) return false;
+      if (filter.createdAt?.$lte && new Date(o.createdAt) > filter.createdAt.$lte) return false;
+      return true;
     });
 
-    return [headers.join(','), ...rows].join('\r\n');
+    return [headers.join(','), ...orders.map(formatOrderRow)].join('\r\n');
   },
 
   /**
    * Export customer registry to CSV (queries Atlas Customer model with in-memory fallback)
    */
   async exportCustomersCsv(): Promise<string> {
-    let customers: any[] = [];
-
-    if (mongoose.connection.readyState === 1) {
-      try {
-        customers = await Customer.find().sort({ totalSpent: -1 }).lean();
-      } catch (err: any) {
-        console.warn(`[ReportsService] Mongo exportCustomersCsv error: ${err?.message}`);
-      }
-    }
-
-    if (customers.length === 0) {
-      customers = db.getState().customers;
-    }
-
     const headers = [
       'Customer Name',
       'Phone',
@@ -259,7 +260,7 @@ export const reportsService = {
       'Last Order Date',
     ];
 
-    const rows = customers.map((c: any) => {
+    const formatCustomerRow = (c: any): string => {
       const lastDate = c.lastOrderDate
         ? new Date(c.lastOrderDate).toISOString().replace('T', ' ').substring(0, 19)
         : 'N/A';
@@ -272,9 +273,27 @@ export const reportsService = {
         escapeCsv(c.totalSpent || 0),
         escapeCsv(lastDate),
       ].join(',');
-    });
+    };
 
-    return [headers.join(','), ...rows].join('\r\n');
+    if (mongoose.connection.readyState === 1) {
+      try {
+        const rows: string[] = [];
+        const cursor = Customer.find()
+          .sort({ totalSpent: -1 })
+          .select('name phone email totalOrders totalSpent lastOrderDate')
+          .lean()
+          .cursor();
+        for await (const c of cursor as any) {
+          rows.push(formatCustomerRow(c));
+        }
+        return [headers.join(','), ...rows].join('\r\n');
+      } catch (err: any) {
+        console.warn(`[ReportsService] Mongo exportCustomersCsv error: ${err?.message}`);
+      }
+    }
+
+    const customers = db.getState().customers;
+    return [headers.join(','), ...customers.map(formatCustomerRow)].join('\r\n');
   },
 
   /**
@@ -282,22 +301,10 @@ export const reportsService = {
    */
   async exportTaxCsv(period = '30days'): Promise<string> {
     const { startDate, endDate } = this.resolveDateRange(period);
-    let orders: any[] = [];
-
-    if (mongoose.connection.readyState === 1) {
-      try {
-        orders = await Order.find({
-          createdAt: { $gte: startDate, $lte: endDate },
-          paymentStatus: 'paid',
-        })
-          .sort({ createdAt: -1 })
-          .lean();
-      } catch {}
-    }
-
-    if (orders.length === 0) {
-      orders = db.getState().orders.filter((o) => o.paymentStatus === 'paid');
-    }
+    const taxConfig = await taxService.getConfig();
+    const totalRate = Number(taxConfig.totalTaxPercent) || 5;
+    const cgstRate = Number(taxConfig.cgstPercent) || Number((totalRate / 2).toFixed(2));
+    const sgstRate = Number(taxConfig.sgstPercent) || Number((totalRate / 2).toFixed(2));
 
     const headers = [
       'Order Number',
@@ -305,18 +312,21 @@ export const reportsService = {
       'Customer Name',
       'Gross Total (INR)',
       'Taxable Amount (INR)',
-      'CGST 2.5% (INR)',
-      'SGST 2.5% (INR)',
-      'Total GST 5% (INR)',
+      `CGST ${cgstRate}% (INR)`,
+      `SGST ${sgstRate}% (INR)`,
+      `Total GST ${totalRate}% (INR)`,
       'Fulfillment',
     ];
 
-    const rows = orders.map((o: any) => {
+    const formatTaxRow = (o: any): string => {
       const gross = o.grandTotal || 0;
-      const tax = o.taxAmount || Math.round((gross * 5) / 105);
-      const taxable = Math.max(0, gross - tax);
-      const cgst = Number((tax / 2).toFixed(2));
-      const sgst = Number((tax / 2).toFixed(2));
+      const tax =
+        o.taxAmount !== undefined && o.taxAmount !== null
+          ? Number(o.taxAmount)
+          : Number(((gross * totalRate) / (100 + totalRate)).toFixed(2));
+      const taxable = Math.max(0, Number((gross - tax).toFixed(2)));
+      const cgst = totalRate > 0 ? Number(((tax * cgstRate) / totalRate).toFixed(2)) : 0;
+      const sgst = Number((tax - cgst).toFixed(2));
       const dateStr = o.createdAt
         ? new Date(o.createdAt).toISOString().replace('T', ' ').substring(0, 19)
         : '';
@@ -332,9 +342,36 @@ export const reportsService = {
         escapeCsv(tax),
         escapeCsv(o.fulfillmentType),
       ].join(',');
-    });
+    };
 
-    return [headers.join(','), ...rows].join('\r\n');
+    if (mongoose.connection.readyState === 1) {
+      try {
+        const rows: string[] = [];
+        const cursor = Order.find({
+          createdAt: { $gte: startDate, $lte: endDate },
+          paymentStatus: 'paid',
+        })
+          .sort({ createdAt: -1 })
+          .select('orderNumber createdAt customerName grandTotal taxAmount fulfillmentType')
+          .lean()
+          .cursor();
+        for await (const o of cursor as any) {
+          rows.push(formatTaxRow(o));
+        }
+        return [headers.join(','), ...rows].join('\r\n');
+      } catch {}
+    }
+
+    const orders = db
+      .getState()
+      .orders.filter(
+        (o) =>
+          o.paymentStatus === 'paid' &&
+          new Date(o.createdAt) >= startDate &&
+          new Date(o.createdAt) <= endDate
+      );
+
+    return [headers.join(','), ...orders.map(formatTaxRow)].join('\r\n');
   },
 
   /**

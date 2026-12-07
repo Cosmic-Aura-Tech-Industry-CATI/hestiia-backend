@@ -5,27 +5,97 @@ import { Invoice as InvoiceModel } from '../invoices/invoice.model.js';
 import { Payment as PaymentModel } from '../payments/payment.model.js';
 import { MenuItem } from '../menu/menu.model.js';
 import { customersService } from '../customers/customers.service.js';
+import { restaurantService } from '../restaurant/restaurant.service.js';
+import { taxService } from '../tax/tax.service.js';
+import { offersService } from '../offers/offers.service.js';
+import { buildUpiQrUri } from '../payments/payments.service.js';
 import { db } from '../../shared/config/db.js';
 import type { Invoice, Payment } from '../../shared/config/store.js';
 import { AppError } from '../../shared/utils/appError.js';
+import { escapeRegex } from '../../shared/utils/index.js';
+import { emailService } from '../../shared/services/email.service.js';
+import { paymentConfig } from '../../config/payment.js';
 import { logger } from '../../config/logger.js';
 import { eventBus, DOMAIN_EVENTS } from '../../events/eventBus.js';
+import { generateOrderAccessToken, verifyOrderAccessToken } from '../../sockets/socketServer.js';
 import type { IOrderItem } from './orders.interface.js';
 
 const VALID_STATUSES = ['pending', 'confirmed', 'preparing', 'ready_for_pickup', 'out_for_delivery', 'completed', 'cancelled'] as const;
 const VALID_PAYMENTS = ['pending', 'authorized', 'paid', 'failed', 'refunded', 'awaiting_verification'] as const;
 
+export interface OrderAccessContext {
+  user?: { id?: string; _id?: string; role?: string; email?: string; phone?: string };
+  guestId?: string;
+  phone?: string;
+  trackingToken?: string;
+}
+
+function normalizePhoneTail(raw?: string): string {
+  const digits = String(raw || '').replace(/\D/g, '');
+  return digits.length >= 10 ? digits.slice(-10) : digits;
+}
+
+export function authorizeOrderAccess(orderDoc: any, ctx?: OrderAccessContext): void {
+  if (!ctx) return;
+
+  const role = String(ctx.user?.role || '').toUpperCase();
+  if (['ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF'].includes(role)) {
+    return;
+  }
+
+  const orderNumber = String(orderDoc?.orderNumber || '');
+  if (ctx.trackingToken && orderNumber && verifyOrderAccessToken(orderNumber, ctx.trackingToken)) {
+    return;
+  }
+
+  if (ctx.guestId && orderDoc?.guestId && ctx.guestId === orderDoc.guestId) {
+    return;
+  }
+
+  const suppliedPhone = normalizePhoneTail(ctx.phone || ctx.user?.phone);
+  const orderPhone = normalizePhoneTail(orderDoc?.customerPhone);
+  if (suppliedPhone && suppliedPhone.length >= 8 && orderPhone && suppliedPhone === orderPhone) {
+    return;
+  }
+
+  throw new AppError(
+    'Order verification required. Provide your guest session, order tracking token, or matching customer phone number.',
+    403
+  );
+}
+
+function sanitizePaymentForClient(p: any, includeInternal = false) {
+  if (!p) return null;
+  const { _id, __v: _v, idempotencyKey: _ik, upiVerifiedBy, collectedBy, ...rest } = p;
+  return {
+    ...rest,
+    id: _id ? String(_id) : rest.id,
+    ...(includeInternal && upiVerifiedBy !== undefined ? { upiVerifiedBy } : {}),
+    ...(includeInternal && collectedBy !== undefined ? { collectedBy } : {}),
+  };
+}
+
+function sanitizeInvoiceForClient(inv: any) {
+  if (!inv) return null;
+  const { _id, __v: _v, ...rest } = inv;
+  return {
+    ...rest,
+    id: _id ? String(_id) : rest.id,
+    items: Array.isArray(rest.items)
+      ? rest.items.map(({ _id: _itemId, ...item }: any) => item)
+      : [],
+  };
+}
+
 export const ordersService = {
   /**
    * Format order document for clean API response
    */
-  formatOrder(doc: any) {
+  formatOrder(doc: any, includeStaffMeta = true) {
     const id = doc?._id ? doc._id.toString() : (doc?.id || '');
     return {
       id,
-      _id: doc?._id || id,
       orderNumber: doc?.orderNumber || '',
-      idempotencyKey: doc?.idempotencyKey,
       customerName: doc?.customerName || '',
       customerPhone: doc?.customerPhone || '',
       customerEmail: doc?.customerEmail || undefined,
@@ -53,11 +123,20 @@ export const ordersService = {
       paymentMethod: doc?.paymentMethod || 'cod',
       paymentStatus: doc?.paymentStatus || 'pending',
       orderStatus: doc?.orderStatus || 'pending',
+      ...(doc?.cancellationReason ? { cancellationReason: doc.cancellationReason } : {}),
+      ...(doc?.cancelledAt
+        ? {
+            cancelledAt: !isNaN(new Date(doc.cancelledAt).getTime())
+              ? new Date(doc.cancelledAt).toISOString()
+              : String(doc.cancelledAt),
+          }
+        : {}),
+      ...(includeStaffMeta && doc?.cancelledBy ? { cancelledBy: doc.cancelledBy } : {}),
       notes: doc?.notes || '',
       statusHistory: (doc?.statusHistory || []).map((sh: any) => ({
         status: sh?.status || '',
         timestamp: sh?.timestamp || new Date(),
-        actor: sh?.actor || 'System',
+        ...(includeStaffMeta ? { actor: sh?.actor || 'System' } : {}),
         note: sh?.note || '',
       })),
       invoiceNumber: doc?.invoiceNumber || '',
@@ -69,23 +148,77 @@ export const ordersService = {
   /**
    * Helper to lookup order document by MongoDB ObjectId or orderNumber
    */
-  async findOrderDoc(idOrNumber: string) {
+  async findOrderDoc(idOrNumber: string, lean = false) {
     if (mongoose.Types.ObjectId.isValid(idOrNumber)) {
-      const byId = await Order.findById(idOrNumber);
+      const q = Order.findById(idOrNumber);
+      const byId = lean ? await q.lean() : await q;
       if (byId) return byId;
     }
-    return Order.findOne({
+    const clean = idOrNumber.trim();
+    const q = Order.findOne({
       $or: [
-        { orderNumber: idOrNumber.trim() },
-        { invoiceNumber: idOrNumber.trim() },
+        { orderNumber: clean },
+        { invoiceNumber: clean },
       ],
     });
+    return lean ? q.lean() : q;
+  },
+
+  /**
+   * Shared idempotent replay response builder for duplicate checkout retries (ownership verified)
+   */
+  async buildIdempotentReplayResponse(orderDoc: any, ctx?: OrderAccessContext) {
+    authorizeOrderAccess(orderDoc, ctx);
+    const state = db.getState();
+    const isStaff = ['ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF'].includes(
+      String(ctx?.user?.role || '').toUpperCase()
+    );
+    const formattedExisting = this.formatOrder(orderDoc, isStaff);
+    let mongoInvoice: any = null;
+    let mongoPayment: any = null;
+
+    if (mongoose.connection.readyState === 1) {
+      [mongoInvoice, mongoPayment] = await Promise.all([
+        InvoiceModel.findOne({
+          $or: [{ orderId: formattedExisting.id }, { orderNumber: formattedExisting.orderNumber }],
+        }).lean(),
+        PaymentModel.findOne({
+          $or: [{ orderId: formattedExisting.id }, { orderNumber: formattedExisting.orderNumber }],
+        }).lean(),
+      ]);
+    }
+
+    const replayQr =
+      formattedExisting.paymentMethod === 'upi'
+        ? {
+            provider: 'upi_qr',
+            upiId: paymentConfig.upiId,
+            merchantName: paymentConfig.merchantName,
+            amount: formattedExisting.grandTotal,
+            amountInPaise: formattedExisting.grandTotalInPaise,
+            currency: 'INR',
+            orderNumber: formattedExisting.orderNumber,
+            qrUri: buildUpiQrUri(formattedExisting.orderNumber, formattedExisting.grandTotal),
+          }
+        : undefined;
+
+    const rawInvoice = mongoInvoice || state.invoices.find((i) => i.orderId === formattedExisting.id) || null;
+    const rawPayment = mongoPayment || state.payments.find((p) => p.orderId === formattedExisting.id) || null;
+
+    return {
+      order: formattedExisting,
+      invoice: sanitizeInvoiceForClient(rawInvoice),
+      payment: sanitizePaymentForClient(rawPayment, isStaff),
+      qrPayment: replayQr,
+      trackingToken: generateOrderAccessToken(formattedExisting.orderNumber),
+      isIdempotentReplay: true,
+    };
   },
 
   /**
    * 1. Place New Order (Direct MongoDB Atlas insertion with real-time dish price verification)
    */
-  async createOrder(data: any) {
+  async createOrder(data: any, ctx?: OrderAccessContext) {
     const {
       customerName,
       customerPhone,
@@ -93,7 +226,8 @@ export const ordersService = {
       deliveryAddress,
       fulfillmentType = 'delivery',
       items,
-      paymentMethod = 'cod',
+      paymentMethod = 'upi',
+      couponCode,
       notes,
       idempotencyKey,
     } = data;
@@ -102,42 +236,62 @@ export const ordersService = {
       throw new AppError('Customer name, phone number, and at least one dining item are required.', 400);
     }
 
+    const normalizedFulfillment = ['dine-in', 'pickup', 'delivery'].includes(String(fulfillmentType).toLowerCase())
+      ? (String(fulfillmentType).toLowerCase() as 'dine-in' | 'pickup' | 'delivery')
+      : 'delivery';
+
+    if (normalizedFulfillment === 'delivery' && (!deliveryAddress || !String(deliveryAddress).trim())) {
+      throw new AppError('Delivery address is required for home delivery orders.', 400);
+    }
+
+    const rawMethod = String(paymentMethod || 'upi').trim().toLowerCase();
+    if (rawMethod === 'online' || rawMethod === 'razorpay') {
+      throw new AppError(
+        'Online gateway payments have been removed. Please use UPI QR payment or Cash on Delivery (COD).',
+        400
+      );
+    }
+    const normalizedPaymentMethod: 'upi' | 'cod' =
+      rawMethod === 'qr' || rawMethod === 'upi_qr' || rawMethod === 'upi'
+        ? 'upi'
+        : rawMethod === 'cod'
+        ? 'cod'
+        : (() => {
+            throw new AppError("Invalid payment method. Supported methods are 'upi' (QR) or 'cod'.", 400);
+          })();
+
     const state = db.getState();
 
-    // 1. Idempotency Check: Prevent duplicate orders on network retries
-    if (idempotencyKey) {
+    // 1. Idempotency Check: Prevent duplicate orders on network retries (verify caller owns replayed order)
+    const normalizedIdempotencyKey = idempotencyKey ? String(idempotencyKey).trim() : undefined;
+    const replayCtx: OrderAccessContext = {
+      user: ctx?.user,
+      guestId: ctx?.guestId,
+      phone: ctx?.phone || customerPhone,
+      trackingToken: ctx?.trackingToken,
+    };
+    if (normalizedIdempotencyKey) {
       if (mongoose.connection.readyState === 1) {
         try {
-          const mongoExisting = await Order.findOne({ idempotencyKey }).lean();
+          const mongoExisting = await Order.findOne({ idempotencyKey: normalizedIdempotencyKey }).lean();
           if (mongoExisting) {
-            const formattedExisting = this.formatOrder(mongoExisting);
-            const [mongoInvoice, mongoPayment] = await Promise.all([
-              InvoiceModel.findOne({
-                $or: [{ orderId: formattedExisting.id }, { orderNumber: formattedExisting.orderNumber }],
-              }).lean(),
-              PaymentModel.findOne({
-                $or: [{ orderId: formattedExisting.id }, { orderNumber: formattedExisting.orderNumber }],
-              }).lean(),
-            ]);
-            return {
-              order: formattedExisting,
-              invoice: mongoInvoice || state.invoices.find((i) => i.orderId === formattedExisting.id) || null,
-              payment: mongoPayment || state.payments.find((p) => p.orderId === formattedExisting.id) || null,
-              isIdempotentReplay: true,
-            };
+            return this.buildIdempotentReplayResponse(mongoExisting, replayCtx);
           }
         } catch {}
-      }
-
-      const existingOrder = state.orders.find((o) => o.idempotencyKey === idempotencyKey);
-      if (existingOrder) {
-        const existingInvoice = state.invoices.find((i) => i.orderId === existingOrder.id);
-        const existingPayment = state.payments.find((p) => p.orderId === existingOrder.id);
-        return { order: existingOrder, invoice: existingInvoice, payment: existingPayment, isIdempotentReplay: true };
+      } else {
+        const existingOrder = state.orders.find((o) => o.idempotencyKey === normalizedIdempotencyKey);
+        if (existingOrder) {
+          return this.buildIdempotentReplayResponse(existingOrder, replayCtx);
+        }
       }
     }
 
-    if (!state.settings.orderAcceptanceEnabled) {
+    const [liveSettings, taxConfig] = await Promise.all([
+      restaurantService.getInfo(),
+      taxService.getConfig(),
+    ]);
+
+    if (!liveSettings.orderAcceptanceEnabled) {
       throw new AppError('We are currently not accepting new online orders. Please call our front desk directly.', 403);
     }
 
@@ -159,7 +313,7 @@ export const ordersService = {
             ...(nonObjectIds.length > 0
               ? [
                   { slug: { $in: nonObjectIds } },
-                  { name: { $in: nonObjectIds.map((n) => new RegExp(`^${n.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&')}$`, 'i')) } },
+                  { name: { $in: nonObjectIds.map((n) => new RegExp(`^${escapeRegex(n)}$`, 'i')) } },
                 ]
               : []),
           ],
@@ -197,7 +351,11 @@ export const ordersService = {
         throw new AppError(`'${dish.name}' is currently sold out and unavailable. Please update your tray.`, 400);
       }
 
-      const qty = Math.max(1, parseInt(requestedItem.quantity, 10) || 1);
+      const rawQty = requestedItem.quantity !== undefined ? Number(requestedItem.quantity) : 1;
+      if (!Number.isFinite(rawQty) || rawQty < 1 || rawQty > 99) {
+        throw new AppError(`Invalid quantity for '${dish.name}'. Quantity must be between 1 and 99.`, 400);
+      }
+      const qty = Math.floor(rawQty);
       const priceInPaise = Math.round(dish.price * 100);
       const itemTotalPaise = priceInPaise * qty;
       calculatedSubtotalPaise += itemTotalPaise;
@@ -215,26 +373,39 @@ export const ordersService = {
     }
 
     const calculatedSubtotal = calculatedSubtotalPaise / 100;
+    const minOrderVal = Number(liveSettings.minOrderValue ?? 0);
 
-    if (fulfillmentType === 'delivery' && calculatedSubtotal < state.settings.minOrderValue) {
+    if (normalizedFulfillment === 'delivery' && calculatedSubtotal < minOrderVal) {
       throw new AppError(
-        `Minimum order value for home delivery is ₹${state.settings.minOrderValue}. Your current subtotal is ₹${calculatedSubtotal}.`,
+        `Minimum order value for home delivery is ₹${minOrderVal}. Your current subtotal is ₹${calculatedSubtotal}.`,
         400
       );
     }
 
     // 3. Integer Arithmetic for Financial Integrity (paise)
-    const taxRatePercent = state.settings.taxRatePercent || 5;
-    const taxInPaise = Math.round((calculatedSubtotalPaise * taxRatePercent) / 100);
-    const taxAmount = taxInPaise / 100;
-
-    const deliveryInPaise = fulfillmentType === 'delivery' ? Math.round((state.settings.deliveryFee || 0) * 100) : 0;
+    const taxRatePercent = Number(taxConfig?.totalTaxPercent ?? liveSettings.taxRatePercent ?? 5);
+    const deliveryInPaise =
+      normalizedFulfillment === 'delivery' ? Math.round((Number(liveSettings.deliveryFee) || 0) * 100) : 0;
     const deliveryCharge = deliveryInPaise / 100;
 
-    const discountInPaise = 0;
-    const discountAmount = 0;
+    let discountInPaise = 0;
+    let discountAmount = 0;
+    const cleanCouponCode = couponCode ? String(couponCode).trim().toUpperCase() : '';
+    if (cleanCouponCode) {
+      const couponResult = await offersService.validateAndCalculateDiscount(
+        cleanCouponCode,
+        calculatedSubtotalPaise,
+        normalizedFulfillment
+      );
+      discountInPaise = couponResult.discountPaise;
+      discountAmount = couponResult.discountAmount;
+    }
 
-    const grandTotalPaise = calculatedSubtotalPaise + taxInPaise + deliveryInPaise - discountInPaise;
+    const taxableSubtotalPaise = Math.max(0, calculatedSubtotalPaise - discountInPaise);
+    const taxInPaise = Math.round((taxableSubtotalPaise * taxRatePercent) / 100);
+    const taxAmount = taxInPaise / 100;
+
+    const grandTotalPaise = Math.max(0, taxableSubtotalPaise + taxInPaise + deliveryInPaise);
     const grandTotal = grandTotalPaise / 100;
 
     // Auto-generate unique order number atomically via MongoDB Counter collection
@@ -243,45 +414,82 @@ export const ordersService = {
     const orderNumber = `HST-${currentYear}-${sequence}`;
     const invoiceNumber = `HST-INV-${sequence}`;
     const now = new Date();
-    // Online and UPI payments always start as pending until a payment gateway verifies them.
     const initialPaymentStatus = 'pending';
+    const guestId = ctx?.guestId || (data.guestId ? String(data.guestId) : undefined);
 
-    // 1. Persist directly in MongoDB Atlas
-    const createdOrder = await Order.create({
-      orderNumber,
-      idempotencyKey,
-      customerName: customerName.trim(),
-      customerPhone: customerPhone.trim(),
-      customerEmail: customerEmail ? customerEmail.trim().toLowerCase() : undefined,
-      deliveryAddress: deliveryAddress ? deliveryAddress.trim() : fulfillmentType === 'dine-in' ? 'Dine-In Table' : 'Pickup Counter',
-      fulfillmentType: ['dine-in', 'pickup', 'delivery'].includes(fulfillmentType) ? fulfillmentType : 'delivery',
-      items: verifiedItems,
-      subtotal: calculatedSubtotal,
-      subtotalInPaise: calculatedSubtotalPaise,
-      taxAmount,
-      taxInPaise,
-      deliveryCharge,
-      deliveryInPaise,
-      discountAmount,
-      discountInPaise,
-      grandTotal,
-      grandTotalInPaise: grandTotalPaise,
-      paymentMethod: ['online', 'cod', 'upi'].includes(paymentMethod) ? paymentMethod : 'cod',
-      paymentStatus: initialPaymentStatus,
-      orderStatus: 'pending',
-      notes: notes ? String(notes).trim() : '',
-      statusHistory: [
-        {
-          status: 'pending',
-          timestamp: now,
-          actor: 'Customer Order Portal',
-          note: `Order placed via ${fulfillmentType.toUpperCase()} with payment method ${paymentMethod.toUpperCase()}`,
-        },
-      ],
-      invoiceNumber,
-    });
+    const qrUri = normalizedPaymentMethod === 'upi' ? buildUpiQrUri(orderNumber, grandTotal) : undefined;
+    const qrPayment =
+      normalizedPaymentMethod === 'upi' && qrUri
+        ? {
+            provider: 'upi_qr',
+            upiId: paymentConfig.upiId,
+            merchantName: paymentConfig.merchantName,
+            amount: grandTotal,
+            amountInPaise: grandTotalPaise,
+            currency: 'INR',
+            orderNumber,
+            qrUri,
+            qrString: qrUri,
+          }
+        : undefined;
+
+    // 1. Persist directly in MongoDB Atlas (unique sparse index on idempotencyKey guards concurrent races)
+    let createdOrder: any;
+    try {
+      createdOrder = await Order.create({
+        orderNumber,
+        idempotencyKey: normalizedIdempotencyKey,
+        guestId,
+        customerName: customerName.trim(),
+        customerPhone: customerPhone.trim(),
+        customerEmail: customerEmail ? customerEmail.trim().toLowerCase() : undefined,
+        deliveryAddress: deliveryAddress
+          ? deliveryAddress.trim()
+          : normalizedFulfillment === 'dine-in'
+          ? 'Dine-In Table'
+          : 'Pickup Counter',
+        fulfillmentType: normalizedFulfillment,
+        items: verifiedItems,
+        subtotal: calculatedSubtotal,
+        subtotalInPaise: calculatedSubtotalPaise,
+        taxAmount,
+        taxInPaise,
+        deliveryCharge,
+        deliveryInPaise,
+        discountAmount,
+        discountInPaise,
+        grandTotal,
+        grandTotalInPaise: grandTotalPaise,
+        paymentMethod: normalizedPaymentMethod,
+        paymentStatus: initialPaymentStatus,
+        orderStatus: 'pending',
+        notes: notes ? String(notes).trim() : '',
+        statusHistory: [
+          {
+            status: 'pending',
+            timestamp: now,
+            actor: 'Customer Order Portal',
+            note: `Order placed via ${normalizedFulfillment.toUpperCase()} with payment method ${normalizedPaymentMethod.toUpperCase()}`,
+          },
+        ],
+        invoiceNumber,
+      });
+    } catch (err: any) {
+      if (err?.code === 11000 && normalizedIdempotencyKey) {
+        const racedExisting = await Order.findOne({ idempotencyKey: normalizedIdempotencyKey }).lean();
+        if (racedExisting) {
+          return this.buildIdempotentReplayResponse(racedExisting, replayCtx);
+        }
+      }
+      throw err;
+    }
+
+    if (cleanCouponCode) {
+      offersService.recordOfferUsage(cleanCouponCode).catch(() => {});
+    }
 
     const formattedOrder = this.formatOrder((createdOrder as any).toJSON());
+    const trackingToken = generateOrderAccessToken(orderNumber);
 
     // 2. Synchronize customer profile directly in MongoDB Atlas Customer collection
     customersService
@@ -322,12 +530,12 @@ export const ordersService = {
         paymentMethod: formattedOrder.paymentMethod,
         paymentStatus: initialPaymentStatus,
         transactionDate: now,
-        idempotencyKey,
-        gatewayTransactionReference: paymentMethod === 'online' ? `razor_${Date.now()}` : undefined,
+        idempotencyKey: normalizedIdempotencyKey,
+        qrUri,
       }),
     ]);
 
-    // 4. Keep in-memory store synchronized for legacy modules (invoices, payments, dashboard)
+    // 4. Keep in-memory store synchronized for legacy modules
     const newInvoice: Invoice = {
       id: 'inv_' + Date.now(),
       invoiceNumber,
@@ -357,17 +565,45 @@ export const ordersService = {
       paymentMethod: formattedOrder.paymentMethod,
       paymentStatus: initialPaymentStatus,
       transactionDate: now.toISOString(),
-      idempotencyKey,
-      gatewayTransactionReference: paymentMethod === 'online' ? `razor_${Date.now()}` : undefined,
+      idempotencyKey: normalizedIdempotencyKey,
+      qrUri,
     };
 
     db.updateState((s) => {
-      s.orders.unshift(formattedOrder as any);
+      s.orders.unshift({ ...formattedOrder, guestId } as any);
       s.invoices.unshift(newInvoice);
       s.payments.unshift(newPayment);
     });
 
     db.logAudit('ORDER_PLACED', 'Customer', `Order ${orderNumber} placed for ₹${grandTotal} by ${customerName}`);
+
+    // 5. Send confirmation email to customer ONLY for food orders when customerEmail is present
+    if (formattedOrder.customerEmail) {
+      emailService
+        .sendOrderConfirmationEmail({
+          to: formattedOrder.customerEmail,
+          customerName: formattedOrder.customerName,
+          orderNumber: formattedOrder.orderNumber,
+          invoiceNumber: formattedOrder.invoiceNumber,
+          fulfillmentType: formattedOrder.fulfillmentType,
+          paymentMethod: formattedOrder.paymentMethod,
+          paymentStatus: formattedOrder.paymentStatus,
+          items: formattedOrder.items.map((item: any) => ({
+            name: item.name,
+            quantity: item.quantity,
+            price: item.price,
+            total: item.total,
+          })),
+          subtotal: formattedOrder.subtotal,
+          taxAmount: formattedOrder.taxAmount,
+          deliveryCharge: formattedOrder.deliveryCharge,
+          discountAmount: formattedOrder.discountAmount,
+          grandTotal: formattedOrder.grandTotal,
+          deliveryAddress: formattedOrder.deliveryAddress,
+          upiUri: qrUri,
+        })
+        .catch((err: any) => logger.warn(`[Orders] Customer confirmation email failed: ${err?.message}`));
+    }
 
     // Emit domain event for order creation
     eventBus.emitEvent(DOMAIN_EVENTS.ORDER_CREATED, {
@@ -376,7 +612,7 @@ export const ordersService = {
       payment: newPayment,
     });
 
-    return { order: formattedOrder, invoice: newInvoice, payment: newPayment };
+    return { order: formattedOrder, invoice: newInvoice, payment: newPayment, qrPayment, trackingToken };
   },
 
   /**
@@ -397,7 +633,7 @@ export const ordersService = {
     const filter: any = {};
 
     if (search && String(search).trim()) {
-      const q = String(search).trim().replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&');
+      const q = escapeRegex(String(search).trim());
       filter.$or = [
         { orderNumber: { $regex: q, $options: 'i' } },
         { customerName: { $regex: q, $options: 'i' } },
@@ -407,7 +643,15 @@ export const ordersService = {
     }
 
     if (orderStatus && orderStatus !== 'all') {
-      filter.orderStatus = orderStatus;
+      const statuses = String(orderStatus)
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (statuses.length > 1) {
+        filter.orderStatus = { $in: statuses };
+      } else if (statuses.length === 1) {
+        filter.orderStatus = statuses[0];
+      }
     }
 
     if (paymentStatus && paymentStatus !== 'all') {
@@ -420,8 +664,15 @@ export const ordersService = {
 
     if (startDate || endDate) {
       filter.createdAt = {};
-      if (startDate) filter.createdAt.$gte = new Date(startDate);
-      if (endDate) filter.createdAt.$lte = new Date(`${endDate}T23:59:59.999Z`);
+      if (startDate) {
+        const start = new Date(String(startDate));
+        if (!isNaN(start.getTime())) filter.createdAt.$gte = start;
+      }
+      if (endDate) {
+        const end = new Date(`${String(endDate).slice(0, 10)}T23:59:59.999Z`);
+        if (!isNaN(end.getTime())) filter.createdAt.$lte = end;
+      }
+      if (Object.keys(filter.createdAt).length === 0) delete filter.createdAt;
     }
 
     const pageNum = Math.max(1, parseInt(String(page), 10) || 1);
@@ -448,17 +699,23 @@ export const ordersService = {
   /**
    * 3. Get Single Order Details (with payment & invoice synchronization)
    */
-  async getOrderDetails(id: string) {
-    const orderDoc = await this.findOrderDoc(id);
+  async getOrderDetails(id: string, ctx?: OrderAccessContext) {
+    const orderDoc = await this.findOrderDoc(id, true);
     if (!orderDoc) {
       throw new AppError('Order not found.', 404);
     }
 
-    const formattedOrder = this.formatOrder(orderDoc);
+    authorizeOrderAccess(orderDoc, ctx);
+
+    const isStaff = ['ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF'].includes(
+      String(ctx?.user?.role || '').toUpperCase()
+    );
+    const formattedOrder = this.formatOrder(orderDoc, isStaff);
     const state = db.getState();
 
     let payment: any = null;
     let invoice: any = null;
+    let queriedMongo = false;
 
     if (mongoose.connection.readyState === 1) {
       try {
@@ -472,20 +729,19 @@ export const ordersService = {
         ]);
         payment = atlasPayment;
         invoice = atlasInvoice;
+        queriedMongo = true;
       } catch {}
     }
 
-    if (!payment) {
+    if (!queriedMongo) {
       payment = state.payments.find((p) => p.orderId === formattedOrder.id || p.orderNumber === formattedOrder.orderNumber) || null;
-    }
-    if (!invoice) {
       invoice = state.invoices.find((i) => i.orderId === formattedOrder.id || i.orderNumber === formattedOrder.orderNumber) || null;
     }
 
     return {
       order: formattedOrder,
-      payment,
-      invoice,
+      payment: sanitizePaymentForClient(payment, isStaff),
+      invoice: sanitizeInvoiceForClient(invoice),
     };
   },
 
@@ -611,10 +867,13 @@ export const ordersService = {
   /**
    * Cancel an order while preserving MongoDB and legacy in-memory state
    */
-  async cancelOrder(orderId: string, reason: string, actor = 'Customer', isCustomer = true) {
+  async cancelOrder(orderId: string, reason: string, actor = 'Customer', isCustomer = true, ctx?: OrderAccessContext) {
     const orderDoc = await this.findOrderDoc(orderId);
     if (!orderDoc) {
       throw new AppError('Order not found.', 404);
+    }
+    if (isCustomer) {
+      authorizeOrderAccess(orderDoc, ctx);
     }
     if (orderDoc.orderStatus === 'cancelled') {
       throw new AppError('This order is already cancelled.', 400);
@@ -687,6 +946,7 @@ export const ordersService = {
       throw new AppError('Order not found.', 404);
     }
 
+    const previousPaymentStatus = orderDoc.paymentStatus;
     const updated = await Order.findByIdAndUpdate(
       orderDoc._id,
       {
@@ -701,6 +961,27 @@ export const ordersService = {
 
     const formatted = this.formatOrder(updated);
 
+    let updatedPaymentDoc: any = null;
+    if (mongoose.connection.readyState === 1) {
+      const paymentUpdateFields: Record<string, any> = { paymentStatus };
+      if (collectedBy) paymentUpdateFields.collectedBy = collectedBy;
+
+      const [mongoPay] = await Promise.all([
+        PaymentModel.findOneAndUpdate(
+          { $or: [{ orderId: formatted.id }, { orderNumber: formatted.orderNumber }] },
+          { $set: paymentUpdateFields },
+          { new: true }
+        ).lean(),
+        InvoiceModel.findOneAndUpdate(
+          { $or: [{ orderId: formatted.id }, { orderNumber: formatted.orderNumber }] },
+          { $set: { paymentStatus } }
+        ),
+      ]);
+      if (mongoPay) {
+        updatedPaymentDoc = { ...mongoPay, id: mongoPay._id ? mongoPay._id.toString() : (mongoPay as any).id };
+      }
+    }
+
     // Sync in-memory state
     db.updateState((s) => {
       const target = s.orders.find((o) => o.id === formatted.id || o.orderNumber === formatted.orderNumber);
@@ -708,17 +989,24 @@ export const ordersService = {
         target.paymentStatus = paymentStatus as any;
         target.updatedAt = new Date().toISOString();
 
-        const payment = s.payments.find((p) => p.orderId === target.id);
+        const payment = s.payments.find((p) => p.orderId === target.id || p.orderNumber === target.orderNumber);
         if (payment) {
           payment.paymentStatus = paymentStatus as any;
           if (collectedBy) payment.collectedBy = collectedBy;
         }
-        const invoice = s.invoices.find((i) => i.orderId === target.id);
+        const invoice = s.invoices.find((i) => i.orderId === target.id || i.orderNumber === target.orderNumber);
         if (invoice) {
           invoice.paymentStatus = paymentStatus as any;
         }
       }
     });
+
+    if (previousPaymentStatus !== 'paid' && paymentStatus === 'paid' && updatedPaymentDoc) {
+      eventBus.emitEvent(DOMAIN_EVENTS.PAYMENT_PAID, {
+        payment: updatedPaymentDoc,
+        actor,
+      });
+    }
 
     db.logAudit('PAYMENT_STATUS_CHANGED', actor, `Order ${formatted.orderNumber} payment marked as ${paymentStatus}`);
     return formatted;
@@ -727,11 +1015,15 @@ export const ordersService = {
   /**
    * 6. Track Order (Public customer lookup by order number)
    */
-  async trackOrder(orderNumber: string) {
-    const orderDoc = await this.findOrderDoc(orderNumber);
+  async trackOrder(orderNumber: string, ctx?: OrderAccessContext) {
+    const orderDoc = await this.findOrderDoc(orderNumber, true);
     if (!orderDoc) {
       throw new AppError(`No order found matching '${orderNumber}'.`, 404);
     }
-    return this.formatOrder(orderDoc);
+    authorizeOrderAccess(orderDoc, ctx);
+    const isStaff = ['ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF'].includes(
+      String(ctx?.user?.role || '').toUpperCase()
+    );
+    return this.formatOrder(orderDoc, isStaff);
   },
 };

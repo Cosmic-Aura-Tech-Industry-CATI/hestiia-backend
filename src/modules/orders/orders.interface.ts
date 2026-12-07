@@ -3,7 +3,7 @@ import { Document, Types } from 'mongoose';
 export type OrderStatus = 'pending' | 'confirmed' | 'preparing' | 'ready_for_pickup' | 'out_for_delivery' | 'completed' | 'cancelled';
 export type PaymentStatus = 'pending' | 'authorized' | 'paid' | 'failed' | 'refunded' | 'awaiting_verification';
 export type FulfillmentType = 'dine-in' | 'pickup' | 'delivery';
-export type PaymentMethod = 'online' | 'cod' | 'upi';
+export type PaymentMethod = 'upi' | 'qr' | 'cod';
 
 export interface IOrderItem {
   dishId: string;
@@ -28,6 +28,7 @@ export interface IOrder {
   id?: string;
   orderNumber: string;
   idempotencyKey?: string;
+  guestId?: string;
   customerName: string;
   customerPhone: string;
   customerEmail?: string;
@@ -48,7 +49,7 @@ export interface IOrder {
   paymentStatus: PaymentStatus;
   orderStatus: OrderStatus;
   cancellationReason?: string;
-  cancelledAt?: string;
+  cancelledAt?: Date | string;
   cancelledBy?: string;
   notes?: string;
   statusHistory: IOrderStatusHistory[];
@@ -60,6 +61,7 @@ export interface IOrder {
 export interface IOrderDocument extends Document {
   orderNumber: string;
   idempotencyKey?: string;
+  guestId?: string;
   customerName: string;
   customerPhone: string;
   customerEmail?: string;
@@ -80,7 +82,7 @@ export interface IOrderDocument extends Document {
   paymentStatus: PaymentStatus;
   orderStatus: OrderStatus;
   cancellationReason?: string;
-  cancelledAt?: string;
+  cancelledAt?: Date | string;
   cancelledBy?: string;
   notes?: string;
   statusHistory: IOrderStatusHistory[];

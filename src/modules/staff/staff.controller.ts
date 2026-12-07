@@ -45,14 +45,14 @@ export const deleteStaffMember = catchAsync(async (req: AuthenticatedRequest, re
 
 export const clockIn = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
   const actor = req.user?.name || req.user?.username || 'Staff';
-  const shift = await staffService.clockIn(req.body, actor);
+  const shift = await staffService.clockIn(req.body, actor, req.user);
   sendCreated(res, { shift }, 'Shift started successfully (Clocked In)');
 });
 
 export const clockOut = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
   const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
   const actor = req.user?.name || req.user?.username || 'Staff';
-  const shift = await staffService.clockOut(id, req.body, actor);
+  const shift = await staffService.clockOut(id, req.body, actor, req.user);
   sendSuccess(res, { shift }, 200, 'Shift completed successfully (Clocked Out)');
 });
 

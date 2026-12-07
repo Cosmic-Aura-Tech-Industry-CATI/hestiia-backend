@@ -34,6 +34,7 @@ export interface IOtpDocument extends Document {
 export interface IOtpRepository {
   createOtp(otpData: Partial<IOtp>): Promise<IOtpDocument>;
   findOtpRecord(email: string, otpType: OtpType): Promise<IOtpDocument | null>;
+  findOtpById?(id: string): Promise<IOtpDocument | null>;
   deleteExistingOtps(email: string, otpType: OtpType): Promise<void>;
   deleteOtpById(id: string): Promise<void>;
 }
@@ -49,7 +50,6 @@ export interface IOtpService {
     maskedEmail: string;
     expiresInSeconds: number;
     message: string;
-    devOtp?: string;
   }>;
 
   verifyOtp(email: string, otpCode: string, otpType: OtpType): Promise<boolean>;

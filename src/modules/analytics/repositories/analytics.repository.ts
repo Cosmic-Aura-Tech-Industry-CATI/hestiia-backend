@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import { db, Order as OrderModel, Payment as PaymentModel, Customer as CustomerModel } from '../../../shared/config/db.js';
+import { MenuItem } from '../../menu/menu.model.js';
 import type { Order, Payment, Customer } from '../../../shared/config/store.js';
 
 export interface DateFilterBoundaries {
@@ -24,6 +25,9 @@ export class AnalyticsRepository {
             .find({
               createdAt: { $gte: start, $lte: end },
             })
+            .select(
+              'orderNumber customerName customerPhone subtotal subtotalInPaise discountAmount discountInPaise grandTotal grandTotalInPaise taxAmount taxInPaise deliveryCharge deliveryInPaise paymentMethod paymentStatus orderStatus fulfillmentType items createdAt'
+            )
             .lean();
         }
       } catch {
@@ -53,6 +57,7 @@ export class AnalyticsRepository {
             .find({
               transactionDate: { $gte: start, $lte: end },
             })
+            .select('paymentMethod paymentStatus amount amountInPaise refundAmount transactionDate')
             .lean();
         }
       } catch {
@@ -119,6 +124,126 @@ export class AnalyticsRepository {
     });
 
     return counts;
+  }
+
+  /**
+   * Aggregate per-customer lifetime history server-side instead of fetching every historical order
+   */
+  async getLifetimeCustomerStats(): Promise<
+    Map<
+      string,
+      { firstOrderDate: string; totalLifetimeOrders: number; totalLifetimeSpendPaise: number; name: string }
+    >
+  > {
+    const history = new Map<
+      string,
+      { firstOrderDate: string; totalLifetimeOrders: number; totalLifetimeSpendPaise: number; name: string }
+    >();
+
+    if (mongoose.connection.readyState === 1) {
+      try {
+        const rows = await OrderModel.aggregate([
+          {
+            $match: {
+              orderStatus: { $ne: 'cancelled' },
+              customerPhone: { $exists: true, $ne: '' },
+            },
+          },
+          {
+            $group: {
+              _id: { $trim: { input: '$customerPhone' } },
+              firstOrderDate: { $min: '$createdAt' },
+              totalLifetimeOrders: { $sum: 1 },
+              totalLifetimeSpendPaise: {
+                $sum: {
+                  $ifNull: [
+                    '$grandTotalInPaise',
+                    { $round: [{ $multiply: [{ $ifNull: ['$grandTotal', 0] }, 100] }, 0] },
+                  ],
+                },
+              },
+              name: { $first: '$customerName' },
+            },
+          },
+        ]);
+
+        for (const r of rows) {
+          if (!r?._id) continue;
+          const firstIso = r.firstOrderDate
+            ? new Date(r.firstOrderDate).toISOString()
+            : new Date().toISOString();
+          history.set(String(r._id), {
+            firstOrderDate: firstIso,
+            totalLifetimeOrders: r.totalLifetimeOrders || 0,
+            totalLifetimeSpendPaise: r.totalLifetimeSpendPaise || 0,
+            name: r.name || 'Customer',
+          });
+        }
+        return history;
+      } catch {
+        // Fall back to local store
+      }
+    }
+
+    const allOrders = (db.getState().orders || []).filter((o) => o.orderStatus !== 'cancelled');
+    for (const o of allOrders) {
+      if (!o.customerPhone) continue;
+      const phone = o.customerPhone.trim();
+      const grandPaise = o.grandTotalInPaise ?? Math.round((o.grandTotal || 0) * 100);
+      const createdIso = o.createdAt ? new Date(o.createdAt).toISOString() : new Date().toISOString();
+      const existing = history.get(phone);
+      if (!existing) {
+        history.set(phone, {
+          firstOrderDate: createdIso,
+          totalLifetimeOrders: 1,
+          totalLifetimeSpendPaise: grandPaise,
+          name: o.customerName || 'Customer',
+        });
+      } else {
+        existing.totalLifetimeOrders += 1;
+        existing.totalLifetimeSpendPaise += grandPaise;
+        if (createdIso < existing.firstOrderDate) existing.firstOrderDate = createdIso;
+        if (o.customerName && existing.name === 'Customer') existing.name = o.customerName;
+      }
+    }
+    return history;
+  }
+
+  /**
+   * Fetch all non-cancelled orders for lifetime customer history
+   */
+  async getAllNonCancelledOrders(): Promise<any[]> {
+    if (mongoose.connection.readyState === 1) {
+      try {
+        return await OrderModel.find({ orderStatus: { $ne: 'cancelled' } })
+          .select('customerPhone customerName grandTotal grandTotalInPaise createdAt orderStatus')
+          .lean();
+      } catch {
+        // Fall back to local store
+      }
+    }
+    return (db.getState().orders || []).filter((o) => o.orderStatus !== 'cancelled');
+  }
+
+  /**
+   * Fetch menu items from MongoDB Atlas with in-memory fallback
+   */
+  async getAllMenuItems(): Promise<any[]> {
+    if (mongoose.connection.readyState === 1) {
+      try {
+        const items = await MenuItem.find().select('name slug category price').lean();
+        return items.map((d: any) => ({
+          id: d._id ? d._id.toString() : d.id,
+          name: d.name,
+          slug: d.slug,
+          category: d.category || 'Uncategorized',
+          price: d.price || 0,
+        }));
+      } catch {
+        // Fall back to local store
+      }
+    }
+    return db.getState().dishes || [];
   }
 }
 

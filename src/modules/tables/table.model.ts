@@ -17,7 +17,6 @@ const tableSchema = new Schema<ITableDocument>(
       required: [true, 'Table zone/section is required'],
       trim: true,
       default: 'AC Main Hall',
-      index: true,
     },
     capacity: {
       type: Number,
@@ -29,7 +28,6 @@ const tableSchema = new Schema<ITableDocument>(
       type: String,
       enum: ['available', 'reserved', 'occupied', 'cleaning', 'maintenance'],
       default: 'available',
-      index: true,
     },
     shape: {
       type: String,
@@ -43,7 +41,6 @@ const tableSchema = new Schema<ITableDocument>(
     branchId: {
       type: String,
       default: 'branch_shyam_nagar',
-      index: true,
     },
     description: {
       type: String,
@@ -53,7 +50,6 @@ const tableSchema = new Schema<ITableDocument>(
     isActive: {
       type: Boolean,
       default: true,
-      index: true,
     },
   },
   {

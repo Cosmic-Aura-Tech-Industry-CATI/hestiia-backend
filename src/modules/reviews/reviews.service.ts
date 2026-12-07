@@ -2,6 +2,13 @@ import mongoose from 'mongoose';
 import { db } from '../../shared/config/db.js';
 import { Review, type IReviewDocument } from './review.model.js';
 import { AppError } from '../../shared/utils/appError.js';
+import { escapeRegex } from '../../shared/utils/index.js';
+
+function formatReviewDoc(r: any) {
+  if (!r) return r;
+  const { _id, __v: _v, ...rest } = r;
+  return { ...rest, id: _id ? String(_id) : rest.id };
+}
 
 export const reviewsService = {
   async getPublicReviews() {
@@ -10,7 +17,7 @@ export const reviewsService = {
         const reviews = await Review.find({ isApproved: true })
           .sort({ createdAt: -1 })
           .lean();
-        if (reviews.length > 0) return reviews;
+        return reviews.map(formatReviewDoc);
       } catch {}
     }
 
@@ -20,7 +27,8 @@ export const reviewsService = {
   },
 
   async submitReview(data: any) {
-    const { customerName, rating, comment, dishName, source = 'website' } = data;
+    const { customerName, rating, comment, dishName } = data;
+    const source = 'website';
 
     if (!customerName || !rating || !comment) {
       throw new AppError('Name, star rating, and review comments are required.', 400);
@@ -64,8 +72,8 @@ export const reviewsService = {
 
   async getAdminReviews(query: any) {
     const { status, rating, search, page = '1', limit = '50' } = query;
-    const pageNum = parseInt(String(page), 10) || 1;
-    const limitNum = parseInt(String(limit), 10) || 50;
+    const pageNum = Math.max(1, parseInt(String(page), 10) || 1);
+    const limitNum = Math.min(100, Math.max(1, parseInt(String(limit), 10) || 50));
 
     if (mongoose.connection.readyState === 1) {
       try {
@@ -75,7 +83,7 @@ export const reviewsService = {
 
         if (rating && rating !== 'all') filter.rating = Number(rating);
         if (search && String(search).trim()) {
-          const q = String(search).trim();
+          const q = escapeRegex(String(search).trim());
           filter.$or = [
             { customerName: { $regex: q, $options: 'i' } },
             { comment: { $regex: q, $options: 'i' } },
@@ -92,14 +100,12 @@ export const reviewsService = {
             .lean(),
         ]);
 
-        if (total > 0 || !search) {
-          return {
-            total,
-            page: pageNum,
-            totalPages: Math.ceil(total / limitNum) || 1,
-            reviews,
-          };
-        }
+        return {
+          total,
+          page: pageNum,
+          totalPages: Math.ceil(total / limitNum) || 1,
+          reviews: reviews.map(formatReviewDoc),
+        };
       } catch {}
     }
 
@@ -127,11 +133,12 @@ export const reviewsService = {
 
     reviews.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 
+    const startIdx = (pageNum - 1) * limitNum;
     return {
       total: reviews.length,
       page: pageNum,
       totalPages: Math.ceil(reviews.length / limitNum) || 1,
-      reviews,
+      reviews: reviews.slice(startIdx, startIdx + limitNum),
     };
   },
 

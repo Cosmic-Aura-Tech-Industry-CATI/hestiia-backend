@@ -1,8 +1,36 @@
+import mongoose from 'mongoose';
 import { db } from '../../shared/config/db.js';
+import { cache } from '../../config/redis.js';
+import { Setting } from './setting.model.js';
+
+const SETTINGS_CACHE_KEY = 'restaurant_settings_doc';
+
+const ALLOWED_SETTING_KEYS = [
+  'restaurantName',
+  'tagline',
+  'eyebrow',
+  'description',
+  'address',
+  'phone',
+  'whatsapp',
+  'email',
+  'openingHours',
+  'timezone',
+  'currency',
+  'currencySymbol',
+  'taxRatePercent',
+  'deliveryFee',
+  'minOrderValue',
+  'orderAcceptanceEnabled',
+  'tableReservationEnabled',
+  'zomatoRating',
+  'socialInstagram',
+  'socialFacebook',
+] as const;
 
 export const settingsService = {
   async getPublicSettings() {
-    const s = db.getState().settings;
+    const s = await this.getAdminSettings();
     return {
       restaurantName: s.restaurantName,
       tagline: s.tagline,
@@ -26,23 +54,60 @@ export const settingsService = {
   },
 
   async getAdminSettings() {
+    if (mongoose.connection.readyState === 1) {
+      const cached = await cache.get(SETTINGS_CACHE_KEY);
+      if (cached) return cached as any;
+
+      try {
+        let doc = await Setting.findOne().lean();
+        if (!doc) {
+          doc = (await Setting.create(db.getState().settings)).toJSON() as any;
+        }
+        if (doc) {
+          await cache.set(SETTINGS_CACHE_KEY, doc, 60);
+          return doc as any;
+        }
+      } catch {}
+    }
     return db.getState().settings;
   },
 
   async updateSettings(updates: any, username = 'admin') {
+    const cleanUpdates: any = {};
+    for (const key of ALLOWED_SETTING_KEYS) {
+      if (updates?.[key] !== undefined) {
+        cleanUpdates[key] = updates[key];
+      }
+    }
+    if (cleanUpdates.taxRatePercent !== undefined) cleanUpdates.taxRatePercent = Number(cleanUpdates.taxRatePercent);
+    if (cleanUpdates.deliveryFee !== undefined) cleanUpdates.deliveryFee = Number(cleanUpdates.deliveryFee);
+    if (cleanUpdates.minOrderValue !== undefined) cleanUpdates.minOrderValue = Number(cleanUpdates.minOrderValue);
+    if (cleanUpdates.orderAcceptanceEnabled !== undefined) {
+      cleanUpdates.orderAcceptanceEnabled = Boolean(cleanUpdates.orderAcceptanceEnabled);
+    }
+    if (cleanUpdates.tableReservationEnabled !== undefined) {
+      cleanUpdates.tableReservationEnabled = Boolean(cleanUpdates.tableReservationEnabled);
+    }
+
     let updatedSettings: any = null;
+    if (mongoose.connection.readyState === 1) {
+      try {
+        updatedSettings = await Setting.findOneAndUpdate(
+          {},
+          { $set: cleanUpdates },
+          { new: true, upsert: true, setDefaultsOnInsert: true }
+        ).lean();
+      } catch {}
+    }
+    await cache.del(SETTINGS_CACHE_KEY);
+    await cache.del('delivery_zones_list');
 
     db.updateState((s) => {
       s.settings = {
         ...s.settings,
-        ...updates,
-        taxRatePercent: updates.taxRatePercent !== undefined ? Number(updates.taxRatePercent) : s.settings.taxRatePercent,
-        deliveryFee: updates.deliveryFee !== undefined ? Number(updates.deliveryFee) : s.settings.deliveryFee,
-        minOrderValue: updates.minOrderValue !== undefined ? Number(updates.minOrderValue) : s.settings.minOrderValue,
-        orderAcceptanceEnabled: updates.orderAcceptanceEnabled !== undefined ? Boolean(updates.orderAcceptanceEnabled) : s.settings.orderAcceptanceEnabled,
-        tableReservationEnabled: updates.tableReservationEnabled !== undefined ? Boolean(updates.tableReservationEnabled) : s.settings.tableReservationEnabled,
+        ...cleanUpdates,
       };
-      updatedSettings = s.settings;
+      if (!updatedSettings) updatedSettings = s.settings;
     });
 
     db.logAudit('UPDATE_SETTINGS', username, 'Updated restaurant settings and operating configuration');

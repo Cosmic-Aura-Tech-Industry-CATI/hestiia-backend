@@ -2,6 +2,8 @@ import mongoose from 'mongoose';
 import { PartyInquiry, type IPartyInquiryDocument } from './party.model.js';
 import { db } from '../../shared/config/store.js';
 import { AppError } from '../../shared/utils/appError.js';
+import { notificationsService } from '../notifications/notifications.service.js';
+import { escapeRegex } from '../../shared/utils/index.js';
 
 const VALID_STATUSES = ['new', 'contacted', 'quoted', 'confirmed', 'cancelled'] as const;
 const VALID_EVENT_TYPES = ['birthday', 'anniversary', 'corporate', 'family_gathering', 'other'] as const;
@@ -34,17 +36,15 @@ export const partyService = {
   /**
    * Fast lookup helper
    */
-  async findInquiryDoc(idOrPhone: string) {
-    if (mongoose.Types.ObjectId.isValid(idOrPhone)) {
-      const byId = await PartyInquiry.findById(idOrPhone);
+  async findInquiryDoc(idOrPhone: string, lean = false) {
+    const clean = idOrPhone.trim();
+    if (mongoose.Types.ObjectId.isValid(clean)) {
+      const q = PartyInquiry.findById(clean);
+      const byId = lean ? await q.lean() : await q;
       if (byId) return byId;
     }
-    return PartyInquiry.findOne({
-      $or: [
-        { phone: idOrPhone.trim() },
-        { _id: mongoose.Types.ObjectId.isValid(idOrPhone) ? idOrPhone : undefined },
-      ].filter(Boolean),
-    });
+    const q = PartyInquiry.findOne({ phone: clean });
+    return lean ? q.lean() : q;
   },
 
   /**
@@ -80,7 +80,18 @@ export const partyService = {
     db.updateState((s) => s.partyInquiries.unshift(formatted as any));
     db.logAudit('PARTY_INQUIRY_CREATED', 'Public Customer', `Party inquiry #${formatted.id} for ${numGuests} guests on ${preferredDate}`);
 
-    return { inquiryId: formatted.id, inquiry: formatted };
+    notificationsService.notifyPartyInquiryCreated(formatted).catch((err: any) => {
+      console.warn(`[PartyService] Notification dispatch failed: ${err?.message}`);
+    });
+
+    const {
+      _id: _omitId,
+      staffNotes: _omitStaffNotes,
+      followUpDate: _omitFollowUp,
+      ...publicInquiry
+    } = formatted;
+
+    return { inquiryId: formatted.id, inquiry: publicInquiry };
   },
 
   /**
@@ -92,7 +103,7 @@ export const partyService = {
     const filter: any = {};
 
     if (search && String(search).trim()) {
-      const q = String(search).trim().replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&');
+      const q = escapeRegex(String(search).trim());
       filter.$or = [
         { customerName: { $regex: q, $options: 'i' } },
         { phone: { $regex: q, $options: 'i' } },
@@ -134,7 +145,7 @@ export const partyService = {
    * 3. Get Single Inquiry By ID
    */
   async getInquiryById(id: string) {
-    const doc = await this.findInquiryDoc(id);
+    const doc = await this.findInquiryDoc(id, true);
     if (!doc) {
       throw new AppError('Party inquiry not found.', 404);
     }

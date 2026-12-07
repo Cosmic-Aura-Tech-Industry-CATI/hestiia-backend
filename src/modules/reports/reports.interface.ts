@@ -32,7 +32,6 @@ export interface SalesAnalyticsResponse {
     pickup: number;
   };
   paymentBreakdown: {
-    online: number;
     upi: number;
     cod: number;
   };

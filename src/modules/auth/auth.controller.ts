@@ -17,7 +17,7 @@ import { authService as defaultAuthService } from './auth.service.js';
 
 /**
  * Step 1: Universal Login (Credentials: email/username + password)
- * Authenticates credentials and creates an access session
+ * Verifies password and dispatches 6-digit Email OTP (2FA)
  */
 export const login = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
   const { email, username, identifier, password } = req.body;
@@ -26,14 +26,12 @@ export const login = catchAsync(async (req: AuthenticatedRequest, res: Response)
   const userIdentifier = email || username || identifier;
   const result = await defaultAuthService.login(userIdentifier, password, ip);
 
-  setAuthCookies(res, result.accessToken, result.refreshToken);
-
   res.status(200).json(result);
 });
 
 /**
  * Dedicated Admin Portal Login Handler
- * Authenticates Admin & Manager accounts; strictly rejects Staff with HTTP 403 Forbidden
+ * Authenticates Admin & Manager credentials, rejects Staff with HTTP 403, dispatches Email OTP
  */
 export const adminLogin = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
   const { email, username, identifier, password } = req.body;
@@ -42,14 +40,12 @@ export const adminLogin = catchAsync(async (req: AuthenticatedRequest, res: Resp
   const userIdentifier = email || username || identifier;
   const result = await defaultAuthService.login(userIdentifier, password, ip, 'ADMIN');
 
-  setAuthCookies(res, result.accessToken, result.refreshToken);
-
   res.status(200).json(result);
 });
 
 /**
  * Dedicated Staff Operations Login Handler
- * Authenticates Staff members for Kitchen, Shifts, and Dining floor operations
+ * Authenticates Staff credentials and dispatches Email OTP
  */
 export const staffLogin = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
   const { email, username, identifier, password } = req.body;
@@ -57,8 +53,6 @@ export const staffLogin = catchAsync(async (req: AuthenticatedRequest, res: Resp
 
   const userIdentifier = email || username || identifier;
   const result = await defaultAuthService.login(userIdentifier, password, ip, 'STAFF');
-
-  setAuthCookies(res, result.accessToken, result.refreshToken);
 
   res.status(200).json(result);
 });
@@ -73,7 +67,28 @@ export const verifyOtp = catchAsync(async (req: AuthenticatedRequest, res: Respo
 
   const result = await defaultAuthService.verifyLoginOtp(email || otpSessionId, otp, ip);
 
-  // Set secure HttpOnly cookies for web dashboard clients
+  setAuthCookies(res, result.accessToken, result.refreshToken);
+
+  res.status(200).json(result);
+});
+
+export const adminVerifyOtp = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
+  const { email, otpSessionId, otp } = req.body;
+  const ip = req.ip || req.socket.remoteAddress || 'unknown';
+
+  const result = await defaultAuthService.verifyLoginOtp(email || otpSessionId, otp, ip, 'ADMIN');
+
+  setAuthCookies(res, result.accessToken, result.refreshToken);
+
+  res.status(200).json(result);
+});
+
+export const staffVerifyOtp = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
+  const { email, otpSessionId, otp } = req.body;
+  const ip = req.ip || req.socket.remoteAddress || 'unknown';
+
+  const result = await defaultAuthService.verifyLoginOtp(email || otpSessionId, otp, ip, 'STAFF');
+
   setAuthCookies(res, result.accessToken, result.refreshToken);
 
   res.status(200).json(result);
@@ -89,7 +104,7 @@ export const resendOtp = catchAsync(async (req: AuthenticatedRequest, res: Respo
   const { email, username, otpSessionId } = req.body;
   const ip = req.ip || req.socket.remoteAddress || 'unknown';
 
-  const result = await defaultAuthService.resendOtp(email || username || otpSessionId, ip);
+  const result = await defaultAuthService.resendOtp(email || username || otpSessionId, ip, otpSessionId);
 
   res.status(200).json(result);
 });
@@ -250,12 +265,20 @@ export const deleteUser = catchAsync(async (req: AuthenticatedRequest, res: Resp
 
 /**
  * Dedicated Superadmin Creation Endpoint
- * Accepts strictly: { name, email, password }
+ * Requires x-setup-secret header or setupSecret body and zero existing active Admins.
  */
 export const createSuperAdmin = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
-  const { name, email, password } = req.body;
+  const { name, email, password, setupSecret } = req.body;
+  const headerSecret = req.headers['x-setup-secret'];
+  const effectiveSecret =
+    typeof headerSecret === 'string' && headerSecret.trim() ? headerSecret.trim() : setupSecret;
 
-  const user = await defaultAuthService.createSuperAdmin({ name, email, password });
+  const user = await defaultAuthService.createSuperAdmin({
+    name,
+    email,
+    password,
+    setupSecret: effectiveSecret,
+  });
 
   res.status(201).json({
     success: true,
@@ -275,6 +298,8 @@ export class AuthController {
   public staffLogin = staffLogin;
   public verifyLogin = verifyOtp;
   public verifyOtp = verifyOtp;
+  public adminVerifyOtp = adminVerifyOtp;
+  public staffVerifyOtp = staffVerifyOtp;
   public resendOtp = resendOtp;
   public refreshAccessToken = refresh;
   public refresh = refresh;
@@ -299,6 +324,8 @@ export default {
   adminLogin,
   staffLogin,
   verifyOtp,
+  adminVerifyOtp,
+  staffVerifyOtp,
   verifyLogin,
   resendOtp,
   refresh,

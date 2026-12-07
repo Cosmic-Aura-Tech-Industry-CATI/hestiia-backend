@@ -70,7 +70,6 @@ const cartSchema = new Schema<ICartDocument>(
       type: String,
       required: [true, 'Guest identifier is required for cart persistence'],
       unique: true,
-      index: true,
       trim: true,
     },
     userId: {
@@ -156,6 +155,7 @@ const cartSchema = new Schema<ICartDocument>(
       transform: (_doc, ret: any) => {
         ret.id = ret._id ? ret._id.toString() : ret.id;
         delete ret.__v;
+        delete ret.guestId;
         return ret;
       },
     },

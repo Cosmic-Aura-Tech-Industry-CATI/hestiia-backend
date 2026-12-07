@@ -105,7 +105,6 @@ const invoiceSchema = new Schema<IInvoiceDocument>(
     issuedAt: {
       type: Date,
       default: Date.now,
-      index: true,
     },
   },
   {
@@ -124,6 +123,7 @@ const invoiceSchema = new Schema<IInvoiceDocument>(
 // High-performance compound indexes for invoice lookup and fiscal reconciliation
 invoiceSchema.index({ customerPhone: 1, issuedAt: -1 });
 invoiceSchema.index({ paymentStatus: 1, issuedAt: -1 });
+invoiceSchema.index({ issuedAt: -1, createdAt: -1 });
 invoiceSchema.index({ createdAt: -1 });
 
 export type Invoice = IInvoiceDocument;

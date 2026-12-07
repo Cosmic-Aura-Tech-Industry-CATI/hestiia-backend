@@ -2,6 +2,8 @@ import mongoose from 'mongoose';
 import { MenuItem, slugify, type IFoodItemDocument } from './menu.model.js';
 import { db } from '../../shared/config/store.js';
 import { AppError } from '../../shared/utils/appError.js';
+import { Order } from '../orders/order.model.js';
+import { escapeRegex } from '../../shared/utils/index.js';
 
 export const menuService = {
   /**
@@ -44,7 +46,7 @@ export const menuService = {
     return MenuItem.findOne({
       $or: [
         { slug: idOrSlug },
-        { name: { $regex: new RegExp(`^${idOrSlug.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&')}$`, 'i') } },
+        { name: { $regex: new RegExp(`^${escapeRegex(idOrSlug)}$`, 'i') } },
       ],
     });
   },
@@ -56,20 +58,21 @@ export const menuService = {
     const { category, isVeg, search, availableOnly } = query;
 
     const filter: any = {};
+    const andConditions: any[] = [];
 
-    // Available only by default
+    // Available only by default, and exclude soft-archived dishes from public storefront
     if (availableOnly !== 'false') {
       filter.available = true;
     }
+    andConditions.push({ name: { $not: /^\[Archived\]/ } });
 
-    // Category filtering (utilizes compound index { available: 1, category: 1, displayOrder: 1 })
+    // Category filtering
     if (category && category !== 'All' && category !== 'all') {
       const cleanCat = category.trim();
       const capitalized = cleanCat.charAt(0).toUpperCase() + cleanCat.slice(1).toLowerCase();
-      filter.$or = [
-        { category: cleanCat },
-        { category: capitalized },
-      ];
+      andConditions.push({
+        $or: [{ category: cleanCat }, { category: capitalized }],
+      });
     }
 
     // Vegetarian filtering
@@ -77,14 +80,20 @@ export const menuService = {
       filter.isVeg = isVeg === 'true';
     }
 
-    // Keyword search (text index or regex fallback)
+    // Keyword search (combined with category via $and so neither overwrites the other)
     if (search && search.trim()) {
-      const term = search.trim();
-      filter.$or = [
-        { name: { $regex: term, $options: 'i' } },
-        { description: { $regex: term, $options: 'i' } },
-        { ingredients: { $regex: term, $options: 'i' } },
-      ];
+      const term = escapeRegex(search.trim());
+      andConditions.push({
+        $or: [
+          { name: { $regex: term, $options: 'i' } },
+          { description: { $regex: term, $options: 'i' } },
+          { ingredients: { $regex: term, $options: 'i' } },
+        ],
+      });
+    }
+
+    if (andConditions.length > 0) {
+      filter.$and = andConditions;
     }
 
     let dishes: any[] = [];
@@ -101,7 +110,7 @@ export const menuService = {
 
     // High availability fallback to in-memory store if DB is offline or empty during startup
     if (dishes.length === 0 && mongoose.connection.readyState !== 1) {
-      let local = db.getState().dishes || [];
+      let local = (db.getState().dishes || []).filter((d) => !/^\[Archived\]/.test(d.name || ''));
       if (availableOnly !== 'false') {
         local = local.filter((d) => d.available !== false);
       }
@@ -140,17 +149,17 @@ export const menuService = {
         }
 
         if (!dish) {
+          dish = await MenuItem.findOne({ slug: id.trim().toLowerCase() }).lean();
+        }
+        if (!dish) {
           dish = await MenuItem.findOne({
-            $or: [
-              { slug: id },
-              { name: { $regex: new RegExp(`^${id.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&')}$`, 'i') } },
-            ],
+            name: { $regex: new RegExp(`^${escapeRegex(id)}$`, 'i') },
           }).lean();
         }
       } catch {}
     }
 
-    if (!dish) {
+    if (!dish && mongoose.connection.readyState !== 1) {
       const local = (db.getState().dishes || []).find(
         (d) => d.id === id || (d as any)._id === id || d.slug === id || d.name.toLowerCase() === id.toLowerCase()
       );
@@ -173,7 +182,7 @@ export const menuService = {
     const filter: any = {};
 
     if (category && category !== 'All' && category !== 'all') {
-      filter.category = { $regex: new RegExp(`^${category.trim()}$`, 'i') };
+      filter.category = { $regex: new RegExp(`^${escapeRegex(category.trim())}$`, 'i') };
     }
 
     if (available !== undefined && available !== 'all') {
@@ -181,7 +190,7 @@ export const menuService = {
     }
 
     if (search && search.trim()) {
-      const term = search.trim();
+      const term = escapeRegex(search.trim());
       filter.$or = [
         { name: { $regex: term, $options: 'i' } },
         { category: { $regex: term, $options: 'i' } },
@@ -338,7 +347,9 @@ export const menuService = {
         throw new AppError('Dish name cannot be empty.', 400);
       }
       updateFields.name = cleanName;
-      updateFields.slug = slugify(cleanName);
+      const baseSlug = slugify(cleanName);
+      const slugCollision = await MenuItem.exists({ slug: baseSlug, _id: { $ne: dish._id } });
+      updateFields.slug = slugCollision ? `${baseSlug}-${Date.now().toString().slice(-4)}` : baseSlug;
     }
 
     if (category !== undefined) {
@@ -460,9 +471,23 @@ export const menuService = {
       throw new AppError('Food item not found.', 404);
     }
 
-    // Check if historical orders reference this dish
-    const orders = db.getState().orders || [];
-    const hasOrders = orders.some((o) => o.items.some((item) => item.dishId === dish._id.toString() || item.dishId === dish.slug));
+    // Check if historical orders reference this dish (query MongoDB Atlas directly)
+    let hasOrders = false;
+    if (mongoose.connection.readyState === 1) {
+      hasOrders = Boolean(
+        await Order.exists({
+          $or: [
+            { 'items.dishId': dish._id.toString() },
+            ...(dish.slug ? [{ 'items.dishId': dish.slug }] : []),
+          ],
+        })
+      );
+    } else {
+      const orders = db.getState().orders || [];
+      hasOrders = orders.some((o) =>
+        o.items.some((item) => item.dishId === dish._id.toString() || item.dishId === dish.slug)
+      );
+    }
 
     if (hasOrders) {
       await MenuItem.findByIdAndUpdate(dish._id, {

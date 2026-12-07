@@ -48,7 +48,6 @@ const reviewSchema = new Schema<IReviewDocument>(
     isApproved: {
       type: Boolean,
       default: false,
-      index: true,
     },
     staffReply: {
       type: String,

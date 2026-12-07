@@ -9,34 +9,36 @@ router.get('/', controller.getPublicOffers);
 router.get('/banners', controller.getBannerOffers);
 router.post('/validate', controller.validateCoupon);
 router.get('/status', controller.getStatus);
-router.get('/:code', controller.getOfferByCode);
 
-// 2. Staff / Admin Protected Endpoints
+// 2. Admin Protected Static Routes (MUST appear before /:code)
 router.get(
   '/stats',
   protect,
-  restrictTo('SUPERADMIN', 'MANAGER', 'STAFF'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'),
   controller.getOffersStats
 );
 
 router.get(
   '/admin/all',
   protect,
-  restrictTo('SUPERADMIN', 'MANAGER', 'STAFF'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'),
   controller.getAdminOffers
 );
+
+// 3. Public Parameterized Lookup (after static routes)
+router.get('/:code', controller.getOfferByCode);
 
 router.post(
   '/',
   protect,
-  restrictTo('SUPERADMIN', 'MANAGER'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'),
   controller.createOffer
 );
 
 router.patch(
   '/:id',
   protect,
-  restrictTo('SUPERADMIN', 'MANAGER'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'),
   controller.updateOffer
 );
 

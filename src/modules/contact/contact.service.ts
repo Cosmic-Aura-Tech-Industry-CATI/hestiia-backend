@@ -2,7 +2,8 @@ import mongoose from 'mongoose';
 import { Contact, type IContactDocument } from './contact.model.js';
 import type { IContactInquiry, ContactStatus, ContactFilterQuery } from './contact.interface.js';
 import { BadRequestError, NotFoundError } from '../../shared/errors/index.js';
-import { jobQueue } from '../../jobs/jobQueue.js';
+import { notificationsService } from '../notifications/notifications.service.js';
+import { escapeRegex } from '../../shared/utils/index.js';
 
 export interface ContactStoreItem {
   id: string;
@@ -22,6 +23,25 @@ export interface ContactStoreItem {
 }
 
 const contactStore: ContactStoreItem[] = [];
+
+function sanitizePublicContact(doc: any) {
+  if (!doc) return doc;
+  const plain = typeof doc.toJSON === 'function' ? doc.toJSON() : doc;
+  const { _id, __v: _v, ipAddress: _ip, userAgent: _ua, responseNotes: _rn, ...rest } = plain;
+  return {
+    ...rest,
+    id: _id ? String(_id) : rest.id,
+  };
+}
+
+function sanitizeAdminContact(doc: any) {
+  if (!doc) return doc;
+  const { _id, __v: _v, ...rest } = doc;
+  return {
+    ...rest,
+    id: _id ? String(_id) : rest.id,
+  };
+}
 
 export const contactService = {
   /**
@@ -92,16 +112,13 @@ export const contactService = {
 
     contactStore.unshift(memoryItem);
 
-    // Dispatch background notification alert for management
-    jobQueue.dispatch('ADMIN_CONTACT_ALERT', {
-      inquiryId: memoryItem.id,
-      name,
-      email,
-      subject,
-      snippet: message.substring(0, 100),
+    // Create full-detail customer contact inquiry notification (without client IP/user-agent fingerprint)
+    const publicContact = sanitizePublicContact(dbInquiry || memoryItem);
+    notificationsService.notifyContactInquiryCreated(publicContact).catch((err: any) => {
+      console.warn(`[ContactService] Notification dispatch failed: ${err?.message}`);
     });
 
-    return dbInquiry || memoryItem;
+    return publicContact;
   },
 
   /**
@@ -128,10 +145,10 @@ export const contactService = {
           filter.status = query.status;
         }
         if (query.subject) {
-          filter.subject = { $regex: new RegExp(query.subject, 'i') };
+          filter.subject = { $regex: new RegExp(escapeRegex(String(query.subject)), 'i') };
         }
         if (query.search) {
-          const searchRegex = new RegExp(query.search.trim(), 'i');
+          const searchRegex = new RegExp(escapeRegex(query.search.trim()), 'i');
           filter.$or = [
             { name: searchRegex },
             { email: searchRegex },
@@ -141,15 +158,31 @@ export const contactService = {
           ];
         }
 
-        const [inquiries, total, newCount, inProgressCount, respondedCount, archivedCount] =
-          await Promise.all([
-            Contact.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
-            Contact.countDocuments(filter),
-            Contact.countDocuments({ status: 'new' }),
-            Contact.countDocuments({ status: 'in_progress' }),
-            Contact.countDocuments({ status: 'responded' }),
-            Contact.countDocuments({ status: 'archived' }),
-          ]);
+        const [facet] = await Contact.aggregate([
+          {
+            $facet: {
+              inquiries: [
+                { $match: filter },
+                { $sort: { createdAt: -1 } },
+                { $skip: skip },
+                { $limit: limit },
+              ],
+              filteredCount: [{ $match: filter }, { $count: 'count' }],
+              statusCounts: [{ $group: { _id: '$status', count: { $sum: 1 } } }],
+            },
+          },
+        ]);
+
+        const inquiries = (facet?.inquiries || []).map(sanitizeAdminContact);
+        const total = facet?.filteredCount?.[0]?.count ?? 0;
+        const countMap: Record<string, number> = {};
+        for (const row of facet?.statusCounts || []) {
+          countMap[row._id] = row.count;
+        }
+        const newCount = countMap.new || 0;
+        const inProgressCount = countMap.in_progress || 0;
+        const respondedCount = countMap.responded || 0;
+        const archivedCount = countMap.archived || 0;
 
         return {
           inquiries,
@@ -226,7 +259,7 @@ export const contactService = {
     if (mongoose.connection.readyState === 1 && mongoose.isValidObjectId(cleanId)) {
       try {
         const item = await Contact.findById(cleanId).lean();
-        if (item) return item;
+        if (item) return sanitizeAdminContact(item);
       } catch (err: any) {
         console.warn(`[ContactService] MongoDB findById failed: ${err?.message}`);
       }
@@ -257,16 +290,22 @@ export const contactService = {
       throw new BadRequestError(`Invalid status. Allowed values: ${validStatuses.join(', ')}`);
     }
 
-    const updateFields: any = { ...updateData };
+    const updateFields: any = {};
+    if (updateData.status !== undefined) updateFields.status = updateData.status;
+    if (updateData.responseNotes !== undefined) updateFields.responseNotes = String(updateData.responseNotes).trim();
     if (updateData.status === 'responded') {
       updateFields.respondedAt = new Date();
-      updateFields.respondedBy = user?.name || user?.email || user?.id || 'Staff';
+      updateFields.respondedBy = user?.name || user?.email || user?.id || 'Admin';
     }
 
     let updatedDoc: any = null;
     if (mongoose.connection.readyState === 1 && mongoose.isValidObjectId(cleanId)) {
       try {
-        updatedDoc = await Contact.findByIdAndUpdate(cleanId, { $set: updateFields }, { new: true }).lean();
+        updatedDoc = await Contact.findByIdAndUpdate(
+          cleanId,
+          { $set: updateFields },
+          { new: true, runValidators: true }
+        ).lean();
       } catch (err: any) {
         console.warn(`[ContactService] MongoDB update failed: ${err?.message}`);
       }
@@ -338,23 +377,32 @@ export const contactService = {
 
     if (mongoose.connection.readyState === 1) {
       try {
-        const [total, newCount, inProgressCount, respondedCount, archivedCount, recentWeekCount] =
-          await Promise.all([
-            Contact.countDocuments(),
-            Contact.countDocuments({ status: 'new' }),
-            Contact.countDocuments({ status: 'in_progress' }),
-            Contact.countDocuments({ status: 'responded' }),
-            Contact.countDocuments({ status: 'archived' }),
-            Contact.countDocuments({ createdAt: { $gte: sevenDaysAgo } }),
-          ]);
+        const [facet] = await Contact.aggregate([
+          {
+            $facet: {
+              statusCounts: [{ $group: { _id: '$status', count: { $sum: 1 } } }],
+              recentWeek: [
+                { $match: { createdAt: { $gte: sevenDaysAgo } } },
+                { $count: 'count' },
+              ],
+            },
+          },
+        ]);
+
+        const countMap: Record<string, number> = {};
+        let total = 0;
+        for (const row of facet?.statusCounts || []) {
+          countMap[row._id] = row.count;
+          total += row.count;
+        }
 
         return {
           total,
-          new: newCount,
-          in_progress: inProgressCount,
-          responded: respondedCount,
-          archived: archivedCount,
-          recentWeekCount,
+          new: countMap.new || 0,
+          in_progress: countMap.in_progress || 0,
+          responded: countMap.responded || 0,
+          archived: countMap.archived || 0,
+          recentWeekCount: facet?.recentWeek?.[0]?.count ?? 0,
         };
       } catch (err: any) {
         console.warn(`[ContactService] MongoDB stats failed: ${err?.message}`);

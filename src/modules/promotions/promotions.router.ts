@@ -8,9 +8,9 @@ const router = Router();
 router.get('/', promotionsController.getPublicPromotions);
 
 // Admin
-router.get('/admin/all', protect, promotionsController.getAdminPromotions);
-router.post('/admin', protect, restrictTo('superadmin', 'manager'), promotionsController.createPromotion);
-router.put('/admin/:id', protect, restrictTo('superadmin', 'manager'), promotionsController.updatePromotion);
-router.delete('/admin/:id', protect, restrictTo('superadmin', 'manager'), promotionsController.deletePromotion);
+router.get('/admin/all', protect, restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'), promotionsController.getAdminPromotions);
+router.post('/admin', protect, restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'), promotionsController.createPromotion);
+router.put('/admin/:id', protect, restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'), promotionsController.updatePromotion);
+router.delete('/admin/:id', protect, restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'), promotionsController.deletePromotion);
 
 export default router;

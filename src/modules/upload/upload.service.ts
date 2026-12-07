@@ -8,6 +8,7 @@ import {
   deleteFromCloudinary,
 } from '../../shared/config/cloudinary.js';
 import { AppError } from '../../shared/utils/appError.js';
+import { assertValidImageMagicBytes } from '../../shared/middlewares/upload.middleware.js';
 import type {
   ProcessedUploadResult,
   UploadOptions,
@@ -29,6 +30,8 @@ export const uploadService = {
     if (!file || !file.path) {
       throw new AppError('Invalid file provided for upload.', 400);
     }
+
+    assertValidImageMagicBytes(file.path);
 
     // 1. Attempt Cloudinary CDN upload if credentials exist
     if (isCloudinaryConfigured()) {
@@ -192,7 +195,6 @@ export const uploadService = {
       localFileCount,
       localTotalBytes,
       localTotalMegabytes: Number((localTotalBytes / (1024 * 1024)).toFixed(2)),
-      uploadsDirectory: UPLOADS_DIR,
       allowedMimeTypes: ['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif'],
       maxFileSizeBytes: 5 * 1024 * 1024,
       maxFileSizeMB: 5,

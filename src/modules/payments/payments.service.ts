@@ -1,62 +1,142 @@
-import crypto from 'crypto';
 import mongoose from 'mongoose';
 import { db, Payment as PaymentModel, Order, Invoice } from '../../shared/config/db.js';
 import type { Payment } from '../../shared/config/store.js';
 import { AppError } from '../../shared/utils/appError.js';
+import { escapeRegex } from '../../shared/utils/index.js';
 import { paymentConfig } from '../../config/payment.js';
 import { eventBus, DOMAIN_EVENTS } from '../../events/eventBus.js';
 import { logger } from '../../config/logger.js';
-import { cache } from '../../config/redis.js';
+import { verifyOrderAccessToken } from '../../sockets/socketServer.js';
+
+export function buildUpiQrUri(orderNumber: string, amountRupees: number): string {
+  const upiId = paymentConfig.upiId || 'hestiia@upi';
+  const merchantName = paymentConfig.merchantName || 'Hestiia Restaurant';
+  const amount = Math.max(0, Number(amountRupees) || 0).toFixed(2);
+  const note = `Hestiia Order ${orderNumber}`;
+  return `upi://pay?pa=${encodeURIComponent(upiId)}&pn=${encodeURIComponent(merchantName)}&am=${amount}&cu=INR&tr=${encodeURIComponent(orderNumber)}&tn=${encodeURIComponent(note)}`;
+}
+
+async function findOrderDocForPayment(orderIdOrNumber: string): Promise<any | null> {
+  const clean = String(orderIdOrNumber || '').trim();
+  if (!clean) return null;
+
+  if (mongoose.connection.readyState === 1) {
+    try {
+      const queryOr: any[] = [{ orderNumber: clean }];
+      if (mongoose.Types.ObjectId.isValid(clean)) {
+        queryOr.unshift({ _id: clean });
+      }
+      const order = await Order.findOne({ $or: queryOr }).lean();
+      if (order) {
+        return { ...order, id: order._id ? order._id.toString() : (order as any).id };
+      }
+    } catch (err: any) {
+      logger.warn(`[Payment] Atlas order lookup failed: ${err?.message}`);
+    }
+  }
+
+  return db.getState().orders.find((o) => o.id === clean || o.orderNumber === clean) || null;
+}
+
+async function findPaymentRecord(criteria: {
+  paymentId?: string;
+  orderId?: string;
+  orderNumber?: string;
+}): Promise<any | null> {
+  const { paymentId, orderId, orderNumber } = criteria;
+
+  if (mongoose.connection.readyState === 1) {
+    const queryOr: any[] = [];
+    if (paymentId) {
+      if (mongoose.Types.ObjectId.isValid(paymentId)) {
+        queryOr.push({ _id: paymentId });
+      }
+      queryOr.push({ paymentReference: paymentId });
+    }
+    if (orderId) {
+      queryOr.push({ orderId });
+      queryOr.push({ orderNumber: orderId });
+    }
+    if (orderNumber) {
+      queryOr.push({ orderNumber });
+    }
+
+    if (queryOr.length > 0) {
+      const dbPayment = await PaymentModel.findOne({ $or: queryOr }).lean();
+      if (dbPayment) {
+        return { ...dbPayment, id: dbPayment._id ? dbPayment._id.toString() : dbPayment.id };
+      }
+    }
+  }
+
+  return (
+    db
+      .getState()
+      .payments.find(
+        (p) =>
+          (paymentId && (p.id === paymentId || p.paymentReference === paymentId)) ||
+          (orderId && (p.orderId === orderId || p.orderNumber === orderId)) ||
+          (orderNumber && p.orderNumber === orderNumber)
+      ) || null
+  );
+}
+
+function authorizeOrderForPayment(
+  order: any,
+  ctx?: { user?: any; guestId?: string; phone?: string; trackingToken?: string }
+) {
+  if (ctx?.user) return;
+  if (ctx?.trackingToken && verifyOrderAccessToken(order.orderNumber, ctx.trackingToken)) return;
+  if (ctx?.guestId && order.guestId && ctx.guestId === order.guestId) return;
+  if (ctx?.phone && order.customerPhone) {
+    const inputDigits = String(ctx.phone).replace(/\D/g, '');
+    const orderDigits = String(order.customerPhone).replace(/\D/g, '');
+    if (inputDigits.length >= 8 && orderDigits.endsWith(inputDigits.slice(-10))) return;
+  }
+  throw new AppError('Unauthorized: Valid customer phone, session, or tracking token is required for this order payment.', 403);
+}
 
 export const paymentsService = {
   async getPayments(query: any) {
     const { search, paymentStatus, paymentMethod, page = '1', limit = '20' } = query;
-    const pageNum = parseInt(String(page), 10) || 1;
-    const limitNum = parseInt(String(limit), 10) || 20;
+    const pageNum = Math.max(1, parseInt(String(page), 10) || 1);
+    const limitNum = Math.min(100, Math.max(1, parseInt(String(limit), 10) || 20));
 
-    // 1. Direct MongoDB Atlas Query
     if (mongoose.connection.readyState === 1) {
-      try {
-        const filter: any = {};
-        if (search && String(search).trim()) {
-          const q = String(search).trim();
-          filter.$or = [
-            { paymentReference: { $regex: q, $options: 'i' } },
-            { orderNumber: { $regex: q, $options: 'i' } },
-            { gatewayTransactionReference: { $regex: q, $options: 'i' } },
-            { upiUtr: { $regex: q, $options: 'i' } },
-          ];
-        }
-        if (paymentStatus && paymentStatus !== 'all') {
-          filter.paymentStatus = paymentStatus;
-        }
-        if (paymentMethod && paymentMethod !== 'all') {
-          filter.paymentMethod = paymentMethod;
-        }
-
-        const [total, payments] = await Promise.all([
-          PaymentModel.countDocuments(filter),
-          PaymentModel.find(filter)
-            .sort({ transactionDate: -1, createdAt: -1 })
-            .skip((pageNum - 1) * limitNum)
-            .limit(limitNum)
-            .lean(),
-        ]);
-
-        if (total > 0 || !search) {
-          return {
-            total,
-            page: pageNum,
-            totalPages: Math.ceil(total / limitNum) || 1,
-            payments,
-          };
-        }
-      } catch (err: any) {
-        logger.warn(`[Payment] Atlas query failed, falling back to local store: ${err?.message}`);
+      const filter: any = {};
+      if (search && String(search).trim()) {
+        const q = escapeRegex(String(search).trim());
+        filter.$or = [
+          { paymentReference: { $regex: q, $options: 'i' } },
+          { orderNumber: { $regex: q, $options: 'i' } },
+          { upiUtr: { $regex: q, $options: 'i' } },
+        ];
       }
+      if (paymentStatus && paymentStatus !== 'all') {
+        filter.paymentStatus = paymentStatus;
+      }
+      if (paymentMethod && paymentMethod !== 'all') {
+        filter.paymentMethod = paymentMethod;
+      }
+
+      const [total, payments] = await Promise.all([
+        PaymentModel.countDocuments(filter),
+        PaymentModel.find(filter)
+          .sort({ transactionDate: -1, createdAt: -1 })
+          .skip((pageNum - 1) * limitNum)
+          .limit(limitNum)
+          .lean(),
+      ]);
+
+      return {
+        total,
+        page: pageNum,
+        totalPages: Math.ceil(total / limitNum) || 1,
+        payments: payments.map((p: any) => ({ ...p, id: p._id ? p._id.toString() : p.id })),
+      };
     }
 
-    // 2. Resilient In-Memory Fallback
+    // Offline fallback
     let payments = [...db.getState().payments];
 
     if (search) {
@@ -65,7 +145,6 @@ export const paymentsService = {
         (p) =>
           p.paymentReference.toLowerCase().includes(q) ||
           p.orderNumber.toLowerCase().includes(q) ||
-          (p.gatewayTransactionReference && p.gatewayTransactionReference.toLowerCase().includes(q)) ||
           (p.upiUtr && p.upiUtr.toLowerCase().includes(q))
       );
     }
@@ -86,304 +165,261 @@ export const paymentsService = {
     return {
       total: payments.length,
       page: pageNum,
-      totalPages: Math.ceil(payments.length / limitNum),
+      totalPages: Math.ceil(payments.length / limitNum) || 1,
       payments: paginated,
     };
   },
 
-  async createPaymentIntent(payload: { orderId: string; idempotencyKey?: string }) {
-    const { orderId, idempotencyKey } = payload;
-    const state = db.getState();
-
-    let order: any = null;
-    if (mongoose.connection.readyState === 1) {
-      try {
-        const queryOr: any[] = [{ orderNumber: orderId }];
-        if (mongoose.Types.ObjectId.isValid(orderId)) {
-          queryOr.unshift({ _id: orderId });
-        }
-        order = await Order.findOne({ $or: queryOr }).lean();
-        if (order) {
-          order.id = order._id ? order._id.toString() : order.id;
-        }
-      } catch (err: any) {
-        logger.warn(`[Payment] Atlas order lookup failed: ${err?.message}`);
-      }
+  /**
+   * Generate UPI QR Payment details & deep-link URI for an order (Razorpay removed; QR only)
+   */
+  async generateQrPayment(
+    payload: { orderId: string; phone?: string; trackingToken?: string },
+    authCtx?: { user?: any; guestId?: string }
+  ) {
+    const { orderId, phone, trackingToken } = payload;
+    if (!orderId) {
+      throw new AppError('orderId or orderNumber is required to generate UPI QR.', 400);
     }
 
+    const order = await findOrderDocForPayment(orderId);
     if (!order) {
-      order = state.orders.find((o) => o.id === orderId || o.orderNumber === orderId);
+      throw new AppError('Order not found for QR payment initialization.', 404);
     }
 
-    if (!order) {
-      throw new AppError('Order not found for payment initialization.', 404);
-    }
+    authorizeOrderForPayment(order, {
+      user: authCtx?.user,
+      guestId: authCtx?.guestId,
+      phone,
+      trackingToken,
+    });
 
     if (order.paymentStatus === 'paid') {
       throw new AppError('This order has already been paid in full.', 400);
     }
 
     if (order.orderStatus === 'cancelled') {
-      throw new AppError('Cannot initiate payment for a cancelled order.', 400);
-    }
-
-    // Idempotency check via cache if key provided
-    if (idempotencyKey) {
-      const cachedIntent = await cache.get(`intent:${idempotencyKey}`);
-      if (cachedIntent) {
-        return cachedIntent;
-      }
+      throw new AppError('Cannot initiate QR payment for a cancelled order.', 400);
     }
 
     const amountInPaise = order.grandTotalInPaise || Math.round(order.grandTotal * 100);
-    const gatewayOrderId = `order_hst_${order.orderNumber.replace(/[^a-zA-Z0-9]/g, '')}_${Date.now()}`;
+    const qrUri = buildUpiQrUri(order.orderNumber, order.grandTotal);
 
-    let updatedPayment: Payment | null = null;
+    if (mongoose.connection.readyState === 1) {
+      await PaymentModel.findOneAndUpdate(
+        {
+          $or: [{ orderId: order.id }, { orderNumber: order.orderNumber }],
+        },
+        {
+          $set: {
+            paymentReference: `PAY_${order.orderNumber}`,
+            orderId: order.id,
+            orderNumber: order.orderNumber,
+            amount: order.grandTotal,
+            amountInPaise,
+            paymentMethod: 'upi',
+            qrUri,
+            transactionDate: new Date(),
+          },
+          $setOnInsert: {
+            paymentStatus: 'pending',
+          },
+        },
+        { upsert: true, new: true }
+      );
+    }
+
     db.updateState((s) => {
-      let payment = s.payments.find((p) => p.orderId === order.id);
+      let payment = s.payments.find((p) => p.orderId === order.id || p.orderNumber === order.orderNumber);
       if (payment) {
-        payment.gatewayOrderId = gatewayOrderId;
+        payment.paymentMethod = 'upi';
+        payment.qrUri = qrUri;
         payment.amountInPaise = amountInPaise;
-        if (idempotencyKey) payment.idempotencyKey = idempotencyKey;
-        updatedPayment = { ...payment };
       } else {
-        payment = {
+        s.payments.unshift({
           id: 'pay_' + Date.now(),
           paymentReference: `PAY_${order.orderNumber}`,
           orderId: order.id,
           orderNumber: order.orderNumber,
           amount: order.grandTotal,
           amountInPaise,
-          paymentMethod: order.paymentMethod,
+          paymentMethod: 'upi',
           paymentStatus: 'pending',
           transactionDate: new Date().toISOString(),
-          gatewayOrderId,
-          idempotencyKey,
-        };
-        s.payments.unshift(payment);
-        updatedPayment = { ...payment };
+          qrUri,
+        });
       }
     });
 
-    if (mongoose.connection.readyState === 1) {
-      try {
-        await PaymentModel.findOneAndUpdate(
-          {
-            $or: [
-              { orderId: order.id },
-              { orderNumber: order.orderNumber },
-              ...(order._id ? [{ orderId: order._id.toString() }] : []),
-            ],
-          },
-          {
-            $set: {
-              paymentReference: `PAY_${order.orderNumber}`,
-              orderId: order.id,
-              orderNumber: order.orderNumber,
-              amount: order.grandTotal,
-              amountInPaise,
-              paymentMethod: order.paymentMethod,
-              paymentStatus: 'pending',
-              gatewayOrderId,
-              idempotencyKey,
-              transactionDate: new Date(),
-            },
-          },
-          { upsert: true, new: true }
-        );
-      } catch (err: any) {
-        logger.warn(`[Payment] Atlas payment upsert failed: ${err?.message}`);
-      }
-    }
-
-    const intentResult = {
-      keyId: paymentConfig.keyId,
-      gatewayOrderId,
+    const result = {
+      provider: 'upi_qr',
+      upiId: paymentConfig.upiId,
+      merchantName: paymentConfig.merchantName,
       amount: order.grandTotal,
       amountInPaise,
       currency: 'INR',
       orderId: order.id,
       orderNumber: order.orderNumber,
-      customerName: order.customerName,
-      customerPhone: order.customerPhone,
-      customerEmail: order.customerEmail,
+      qrUri,
+      qrString: qrUri,
     };
-
-    if (idempotencyKey) {
-      await cache.set(`intent:${idempotencyKey}`, intentResult, 900); // 15 min lock
-    }
 
     eventBus.emitEvent(DOMAIN_EVENTS.PAYMENT_INTENT_CREATED, {
       orderId: order.id,
       orderNumber: order.orderNumber,
       amount: order.grandTotal,
-      gatewayOrderId,
+      provider: 'upi_qr',
     });
 
-    return intentResult;
+    return result;
   },
 
-  async verifyOnlinePayment(payload: {
-    orderId: string;
-    paymentId?: string;
-    gatewayOrderId: string;
-    gatewayPaymentId: string;
-    gatewaySignature: string;
-  }) {
-    const { orderId, gatewayOrderId, gatewayPaymentId, gatewaySignature } = payload;
-
-    if (!gatewayOrderId || !gatewayPaymentId || !gatewaySignature) {
-      throw new AppError('gatewayOrderId, gatewayPaymentId, and gatewaySignature are mandatory for verification.', 400);
-    }
-
-    // 1. Cryptographic HMAC-SHA256 signature verification (Never trust frontend)
-    const body = `${gatewayOrderId}|${gatewayPaymentId}`;
-    const expectedSignature = crypto
-      .createHmac('sha256', paymentConfig.keySecret)
-      .update(body)
-      .digest('hex');
-
-    const isValidSignature =
-      expectedSignature === gatewaySignature ||
-      // In development/test mock mode, accept mock signatures starting with 'valid_mock_'
-      (process.env.NODE_ENV !== 'production' && gatewaySignature.startsWith('valid_mock_'));
-
-    if (!isValidSignature) {
-      logger.warn(`[Payment] Cryptographic signature mismatch for order ${orderId}`);
-      throw new AppError('Payment signature verification failed. Untrusted payment transaction rejected.', 400);
-    }
-
-    const now = new Date().toISOString();
-    let verifiedPayment: Payment | null = null;
-
-    db.updateState((s) => {
-      const payment = s.payments.find(
-        (p) =>
-          p.orderId === orderId ||
-          p.orderNumber === orderId ||
-          (p.gatewayOrderId && p.gatewayOrderId === gatewayOrderId)
-      );
-
-      if (payment) {
-        payment.paymentStatus = 'paid';
-        payment.gatewayTransactionReference = gatewayPaymentId;
-        payment.gatewaySignature = gatewaySignature;
-        payment.transactionDate = now;
-        verifiedPayment = { ...payment };
-      }
-    });
-
-    if (!verifiedPayment) {
-      throw new AppError('Payment record not found for verification.', 404);
-    }
-
-    if (mongoose.connection.readyState === 1) {
-      try {
-        await PaymentModel.findOneAndUpdate(
-          {
-            $or: [
-              { orderId },
-              { orderNumber: orderId },
-              { gatewayOrderId },
-            ],
-          },
-          {
-            $set: {
-              paymentStatus: 'paid',
-              gatewayTransactionReference: gatewayPaymentId,
-              gatewaySignature,
-              transactionDate: new Date(),
-            },
-          }
-        );
-        await Order.findOneAndUpdate(
-          {
-            $or: [
-              { orderNumber: (verifiedPayment as Payment).orderNumber },
-              { id: orderId },
-              ...(mongoose.Types.ObjectId.isValid(orderId) ? [{ _id: orderId }] : []),
-            ],
-          },
-          {
-            $set: { paymentStatus: 'paid' },
-            $push: {
-              statusHistory: {
-                status: 'paid',
-                timestamp: new Date(),
-                actor: 'Payment Gateway',
-                note: `Payment verified online. Txn: ${gatewayPaymentId}`,
-              },
-            },
-          }
-        );
-      } catch (err: any) {
-        logger.warn(`[Payment] Atlas verifyOnlinePayment sync failed: ${err?.message}`);
-      }
-    }
-
-    db.logAudit(
-      'PAYMENT_VERIFIED_ONLINE',
-      'Payment Gateway',
-      `Payment ${(verifiedPayment as Payment).paymentReference} verified online. Gateway Txn: ${gatewayPaymentId}`
-    );
-
-    // 2. Publish Domain Event to orchestrate decoupled updates
-    eventBus.emitEvent(DOMAIN_EVENTS.PAYMENT_PAID, {
-      payment: verifiedPayment,
-      actor: 'Razorpay Gateway Verification',
-      gatewayTxn: gatewayPaymentId,
-    });
-
-    return verifiedPayment;
-  },
-
-  async submitManualUpiReference(payload: {
-    orderId: string;
-    orderNumber?: string;
-    upiUtr: string;
-  }) {
-    const { orderId, orderNumber, upiUtr } = payload;
+  /**
+   * Customer submits UPI Transaction Reference (UTR) after scanning merchant QR
+   */
+  async submitManualUpiReference(
+    payload: {
+      orderId?: string;
+      orderNumber?: string;
+      upiUtr: string;
+      phone?: string;
+      trackingToken?: string;
+    },
+    authCtx?: { user?: any; guestId?: string }
+  ) {
+    const { orderId, orderNumber, upiUtr, phone, trackingToken } = payload;
+    const lookupKey = orderNumber || orderId || '';
     const cleanUtr = String(upiUtr || '').trim();
 
-    if (!cleanUtr || cleanUtr.length < 8 || cleanUtr.length > 25) {
-      throw new AppError('A valid 8-22 digit UPI Transaction Reference / UTR number is required.', 400);
+    if (!lookupKey) {
+      throw new AppError('orderId or orderNumber is required.', 400);
     }
 
-    const state = db.getState();
-
-    // Prevent duplicate UTR fraud
-    const duplicateUtr = state.payments.find(
-      (p) => p.upiUtr === cleanUtr && p.paymentStatus === 'paid'
-    );
-    if (duplicateUtr) {
-      throw new AppError('This UPI UTR reference has already been claimed by another transaction.', 400);
+    if (!/^[a-zA-Z0-9]{8,25}$/.test(cleanUtr)) {
+      throw new AppError('A valid 8-25 character alphanumeric UPI Transaction Reference / UTR number is required.', 400);
     }
 
-    const now = new Date().toISOString();
-    let updatedPayment: Payment | null = null;
+    const order = await findOrderDocForPayment(lookupKey);
+    if (!order) {
+      throw new AppError('Order not found for UPI submission.', 404);
+    }
+
+    authorizeOrderForPayment(order, {
+      user: authCtx?.user,
+      guestId: authCtx?.guestId,
+      phone,
+      trackingToken,
+    });
+
+    if (order.paymentStatus === 'paid') {
+      throw new AppError('This order has already been paid.', 400);
+    }
+    if (order.orderStatus === 'cancelled') {
+      throw new AppError('Cannot submit payment for a cancelled order.', 400);
+    }
+
+    // Prevent duplicate UTR reuse across MongoDB and in-memory state
+    if (mongoose.connection.readyState === 1) {
+      const duplicateMongo = await PaymentModel.findOne({
+        upiUtr: cleanUtr,
+        orderNumber: { $ne: order.orderNumber },
+        paymentStatus: { $in: ['paid', 'awaiting_verification'] },
+      }).lean();
+      if (duplicateMongo) {
+        throw new AppError('This UPI UTR reference has already been claimed by another transaction.', 409);
+      }
+    } else {
+      const duplicateMem = db
+        .getState()
+        .payments.find(
+          (p) =>
+            p.upiUtr === cleanUtr &&
+            p.orderNumber !== order.orderNumber &&
+            (p.paymentStatus === 'paid' || p.paymentStatus === 'awaiting_verification')
+        );
+      if (duplicateMem) {
+        throw new AppError('This UPI UTR reference has already been claimed by another transaction.', 409);
+      }
+    }
+
+    const nowDate = new Date();
+    const nowIso = nowDate.toISOString();
+    let updatedPayment: any = null;
+
+    if (mongoose.connection.readyState === 1) {
+      const dbPayment = await PaymentModel.findOneAndUpdate(
+        {
+          $or: [{ orderId: order.id }, { orderNumber: order.orderNumber }],
+        },
+        {
+          $set: {
+            paymentReference: `PAY_${order.orderNumber}`,
+            orderId: order.id,
+            orderNumber: order.orderNumber,
+            amount: order.grandTotal,
+            amountInPaise: order.grandTotalInPaise || Math.round(order.grandTotal * 100),
+            paymentMethod: 'upi',
+            paymentStatus: 'awaiting_verification',
+            upiUtr: cleanUtr,
+            upiSubmittedAt: nowDate,
+          },
+        },
+        { upsert: true, new: true }
+      ).lean();
+
+      if (dbPayment) {
+        updatedPayment = { ...dbPayment, id: dbPayment._id ? dbPayment._id.toString() : dbPayment.id };
+      }
+
+      await Order.findByIdAndUpdate(order._id || order.id, {
+        $set: { paymentMethod: 'upi', paymentStatus: 'awaiting_verification' },
+        $push: {
+          statusHistory: {
+            status: order.orderStatus || 'pending',
+            timestamp: nowDate,
+            actor: 'Customer',
+            note: `Submitted UPI QR UTR: ${cleanUtr}. Awaiting cashier/admin verification.`,
+          },
+        },
+      });
+    }
 
     db.updateState((s) => {
-      const payment = s.payments.find(
-        (p) => (orderId && p.orderId === orderId) || (orderNumber && p.orderNumber === orderNumber)
-      );
+      let memPayment = s.payments.find((p) => p.orderId === order.id || p.orderNumber === order.orderNumber);
+      if (memPayment) {
+        memPayment.paymentMethod = 'upi';
+        memPayment.paymentStatus = 'awaiting_verification';
+        memPayment.upiUtr = cleanUtr;
+        memPayment.upiSubmittedAt = nowIso;
+        if (!updatedPayment) updatedPayment = { ...memPayment };
+      } else {
+        const createdMem: Payment = {
+          id: updatedPayment?.id || 'pay_' + Date.now(),
+          paymentReference: `PAY_${order.orderNumber}`,
+          orderId: order.id,
+          orderNumber: order.orderNumber,
+          amount: order.grandTotal,
+          amountInPaise: order.grandTotalInPaise || Math.round(order.grandTotal * 100),
+          paymentMethod: 'upi',
+          paymentStatus: 'awaiting_verification',
+          transactionDate: nowIso,
+          upiUtr: cleanUtr,
+          upiSubmittedAt: nowIso,
+        };
+        s.payments.unshift(createdMem);
+        if (!updatedPayment) updatedPayment = { ...createdMem };
+      }
 
-      if (payment) {
-        payment.paymentMethod = 'upi';
-        payment.paymentStatus = 'awaiting_verification';
-        payment.upiUtr = cleanUtr;
-        payment.upiSubmittedAt = now;
-        updatedPayment = { ...payment };
-
-        const order = s.orders.find((o) => o.id === payment.orderId || o.orderNumber === payment.orderNumber);
-        if (order) {
-          order.paymentStatus = 'awaiting_verification';
-          order.statusHistory.push({
-            status: order.orderStatus,
-            timestamp: now,
-            actor: 'Customer',
-            note: `Submitted manual UPI UTR: ${cleanUtr}. Awaiting cashier/manager credit verification.`,
-          });
-        }
+      const memOrder = s.orders.find((o) => o.id === order.id || o.orderNumber === order.orderNumber);
+      if (memOrder) {
+        memOrder.paymentMethod = 'upi';
+        memOrder.paymentStatus = 'awaiting_verification';
+        memOrder.statusHistory.push({
+          status: memOrder.orderStatus,
+          timestamp: nowIso,
+          actor: 'Customer',
+          note: `Submitted UPI QR UTR: ${cleanUtr}. Awaiting cashier/admin verification.`,
+        });
       }
     });
 
@@ -391,154 +427,139 @@ export const paymentsService = {
       throw new AppError('Payment record not found for UPI submission.', 404);
     }
 
-    if (mongoose.connection.readyState === 1) {
-      try {
-        await PaymentModel.findOneAndUpdate(
-          {
-            $or: [
-              ...(orderId ? [{ orderId }] : []),
-              ...(orderNumber ? [{ orderNumber }] : []),
-            ],
-          },
-          {
-            $set: {
-              paymentMethod: 'upi',
-              paymentStatus: 'awaiting_verification',
-              upiUtr: cleanUtr,
-              upiSubmittedAt: new Date(),
-            },
-          }
-        );
-        await Order.findOneAndUpdate(
-          {
-            $or: [
-              ...(orderId ? [{ id: orderId }, ...(mongoose.Types.ObjectId.isValid(orderId) ? [{ _id: orderId }] : [])] : []),
-              ...(orderNumber ? [{ orderNumber }] : []),
-            ],
-          },
-          {
-            $set: { paymentStatus: 'awaiting_verification' },
-            $push: {
-              statusHistory: {
-                status: 'pending',
-                timestamp: new Date(),
-                actor: 'Customer',
-                note: `Submitted manual UPI UTR: ${cleanUtr}. Awaiting cashier/manager credit verification.`,
-              },
-            },
-          }
-        );
-      } catch (err: any) {
-        logger.warn(`[Payment] Atlas submitManualUpiReference sync failed: ${err?.message}`);
-      }
-    }
-
-    db.logAudit(
-      'UPI_UTR_SUBMITTED',
-      'Customer',
-      `Order ${(updatedPayment as Payment).orderNumber} submitted UPI UTR ${cleanUtr}`
-    );
+    db.logAudit('UPI_UTR_SUBMITTED', 'Customer', `Order ${order.orderNumber} submitted UPI UTR ${cleanUtr}`);
 
     eventBus.emitEvent(DOMAIN_EVENTS.PAYMENT_UPI_SUBMITTED, {
       payment: updatedPayment,
       upiUtr: cleanUtr,
     });
 
-    return updatedPayment;
+    const {
+      idempotencyKey: _ik,
+      upiVerifiedBy: _uv,
+      collectedBy: _cb,
+      __v: _v,
+      _id,
+      ...safePayment
+    } = updatedPayment || {};
+    return {
+      ...safePayment,
+      id: _id ? String(_id) : safePayment?.id,
+    };
   },
 
+  /**
+   * Admin verifies (approves or rejects) manual UPI QR UTR payment
+   */
   async verifyManualUpi(
     payload: { paymentId?: string; orderNumber?: string; approved: boolean; reason?: string },
-    actor = 'Staff'
+    actor = 'Admin'
   ) {
     const { paymentId, orderNumber, approved, reason } = payload;
-    const now = new Date().toISOString();
-    let resultPayment: Payment | null = null;
+    if (typeof approved !== 'boolean') {
+      throw new AppError("Boolean field 'approved' is required.", 400);
+    }
 
-    db.updateState((s) => {
-      const payment = s.payments.find(
-        (p) => (paymentId && p.id === paymentId) || (orderNumber && p.orderNumber === orderNumber)
-      );
-
-      if (payment) {
-        if (approved) {
-          payment.paymentStatus = 'paid';
-          payment.upiVerifiedAt = now;
-          payment.upiVerifiedBy = actor;
-          resultPayment = { ...payment };
-        } else {
-          payment.paymentStatus = 'failed';
-          payment.upiVerifiedAt = now;
-          payment.upiVerifiedBy = actor;
-          resultPayment = { ...payment };
-
-          const order = s.orders.find((o) => o.id === payment.orderId);
-          if (order) {
-            order.paymentStatus = 'failed';
-            order.statusHistory.push({
-              status: order.orderStatus,
-              timestamp: now,
-              actor,
-              note: `UPI verification rejected: ${reason || 'UTR not reflected in bank account'}.`,
-            });
-          }
-        }
-      }
-    });
-
-    if (!resultPayment) {
+    const existingPayment = await findPaymentRecord({ paymentId, orderNumber });
+    if (!existingPayment) {
       throw new AppError('Payment record not found.', 404);
     }
 
+    if (existingPayment.paymentStatus === 'paid' && approved) {
+      throw new AppError('This UPI payment is already verified and paid.', 400);
+    }
+    if (existingPayment.paymentStatus === 'refunded') {
+      throw new AppError('Cannot verify a refunded payment.', 400);
+    }
+
+    const nowDate = new Date();
+    const nowIso = nowDate.toISOString();
+    const newStatus = approved ? 'paid' : 'failed';
+    let resultPayment: any = {
+      ...existingPayment,
+      paymentStatus: newStatus,
+      upiVerifiedAt: nowIso,
+      upiVerifiedBy: actor,
+    };
+
     if (mongoose.connection.readyState === 1) {
-      try {
-        await PaymentModel.findOneAndUpdate(
-          {
-            $or: [
-              ...(paymentId ? [{ id: paymentId }, ...(mongoose.Types.ObjectId.isValid(paymentId) ? [{ _id: paymentId }] : [])] : []),
-              ...(orderNumber ? [{ orderNumber }] : []),
-            ],
+      const dbUpdated = await PaymentModel.findOneAndUpdate(
+        { _id: existingPayment._id || existingPayment.id },
+        {
+          $set: {
+            paymentStatus: newStatus,
+            upiVerifiedAt: nowDate,
+            upiVerifiedBy: actor,
           },
+        },
+        { new: true }
+      ).lean();
+
+      if (dbUpdated) {
+        resultPayment = { ...dbUpdated, id: dbUpdated._id ? dbUpdated._id.toString() : dbUpdated.id };
+      }
+
+      if (!approved) {
+        await Order.findOneAndUpdate(
+          { orderNumber: existingPayment.orderNumber },
           {
-            $set: {
-              paymentStatus: approved ? 'paid' : 'failed',
-              upiVerifiedAt: new Date(),
-              upiVerifiedBy: actor,
+            $set: { paymentStatus: 'failed' },
+            $push: {
+              statusHistory: {
+                status: 'pending',
+                timestamp: nowDate,
+                actor,
+                note: `UPI verification rejected: ${reason || 'UTR not reflected in bank account'}.`,
+              },
             },
           }
         );
-        if (!approved) {
-          await Order.findOneAndUpdate(
-            { orderNumber: (resultPayment as Payment).orderNumber },
-            {
-              $set: { paymentStatus: 'failed' },
-              $push: {
-                statusHistory: {
-                  status: 'payment_failed',
-                  timestamp: new Date(),
-                  actor,
-                  note: `UPI verification rejected: ${reason || 'UTR not reflected in bank account'}.`,
-                },
-              },
-            }
-          );
-        }
-      } catch (err: any) {
-        logger.warn(`[Payment] Atlas verifyManualUpi sync failed: ${err?.message}`);
       }
+
+      await Invoice.findOneAndUpdate(
+        { orderNumber: existingPayment.orderNumber },
+        { $set: { paymentStatus: newStatus } }
+      );
     }
 
+    db.updateState((s) => {
+      const memPay = s.payments.find(
+        (p) => p.id === existingPayment.id || p.orderNumber === existingPayment.orderNumber
+      );
+      if (memPay) {
+        memPay.paymentStatus = newStatus;
+        memPay.upiVerifiedAt = nowIso;
+        memPay.upiVerifiedBy = actor;
+      }
+
+      const memOrder = s.orders.find((o) => o.orderNumber === existingPayment.orderNumber);
+      if (memOrder && !approved) {
+        memOrder.paymentStatus = 'failed';
+        memOrder.statusHistory.push({
+          status: memOrder.orderStatus,
+          timestamp: nowIso,
+          actor,
+          note: `UPI verification rejected: ${reason || 'UTR not reflected in bank account'}.`,
+        });
+      }
+
+      const memInv = s.invoices.find((i) => i.orderNumber === existingPayment.orderNumber);
+      if (memInv) {
+        memInv.paymentStatus = newStatus;
+      }
+    });
+
     if (approved) {
-      db.logAudit('UPI_VERIFIED_SUCCESS', actor, `UPI payment verified for order ${(resultPayment as Payment).orderNumber}`);
+      db.logAudit('UPI_VERIFIED_SUCCESS', actor, `UPI payment verified for order ${resultPayment.orderNumber}`);
       eventBus.emitEvent(DOMAIN_EVENTS.PAYMENT_PAID, {
         payment: resultPayment,
-        actor: `Staff Verification (${actor})`,
+        actor: `Admin Verification (${actor})`,
       });
     } else {
-      db.logAudit('UPI_VERIFIED_REJECTED', actor, `UPI payment rejected for order ${(resultPayment as Payment).orderNumber}`);
+      db.logAudit('UPI_VERIFIED_REJECTED', actor, `UPI payment rejected for order ${resultPayment.orderNumber}`);
       eventBus.emitEvent(DOMAIN_EVENTS.PAYMENT_FAILED, {
         payment: resultPayment,
-        actor: `Staff Verification (${actor})`,
+        actor: `Admin Verification (${actor})`,
         reason,
       });
     }
@@ -546,267 +567,358 @@ export const paymentsService = {
     return resultPayment;
   },
 
+  /**
+   * Process refund (Admin only; strictly validates amount against paid total)
+   */
   async processRefund(
     payload: { paymentId?: string; orderId?: string; refundAmount?: number; reason?: string },
-    actor = 'Staff'
+    actor = 'Admin'
   ) {
     const { paymentId, orderId, refundAmount, reason } = payload;
-    const now = new Date().toISOString();
-    let refundedPayment: Payment | null = null;
-
-    db.updateState((s) => {
-      const payment = s.payments.find(
-        (p) => (paymentId && p.id === paymentId) || (orderId && p.orderId === orderId)
-      );
-
-      if (payment) {
-        if (payment.paymentStatus !== 'paid') {
-          return; // Only paid payments are refundable
-        }
-        payment.paymentStatus = 'refunded';
-        payment.refundReference = `RFD_${Date.now()}`;
-        payment.refundAmount = refundAmount || payment.amount;
-        payment.refundReason = reason || 'Order cancelled';
-        payment.refundedAt = now;
-        refundedPayment = { ...payment };
-
-        const invoice = s.invoices.find((i) => i.orderId === payment.orderId);
-        if (invoice) {
-          invoice.paymentStatus = 'refunded';
-        }
-      }
-    });
-
-    if (!refundedPayment) {
+    const existingPayment = await findPaymentRecord({ paymentId, orderId });
+    if (!existingPayment) {
       return null;
     }
 
-    if (mongoose.connection.readyState === 1) {
-      try {
-        await PaymentModel.findOneAndUpdate(
-          {
-            $or: [
-              ...(paymentId ? [{ id: paymentId }, ...(mongoose.Types.ObjectId.isValid(paymentId) ? [{ _id: paymentId }] : [])] : []),
-              ...(orderId ? [{ orderId }] : []),
-              { orderNumber: (refundedPayment as Payment).orderNumber },
-            ],
-          },
-          {
-            $set: {
-              paymentStatus: 'refunded',
-              refundReference: (refundedPayment as Payment).refundReference,
-              refundAmount: (refundedPayment as Payment).refundAmount,
-              refundReason: (refundedPayment as Payment).refundReason,
-              refundedAt: new Date(),
-            },
-          }
-        );
-        await Invoice.findOneAndUpdate(
-          {
-            $or: [
-              ...(orderId ? [{ orderId }] : []),
-              { orderNumber: (refundedPayment as Payment).orderNumber },
-            ],
-          },
-          { $set: { paymentStatus: 'refunded' } }
-        );
-      } catch (err: any) {
-        logger.warn(`[Payment] Atlas processRefund sync failed: ${err?.message}`);
-      }
+    if (existingPayment.paymentStatus !== 'paid') {
+      throw new AppError('Only paid transactions are eligible for refund.', 400);
     }
+
+    const effectiveRefundAmount = refundAmount !== undefined ? Number(refundAmount) : existingPayment.amount;
+    if (!Number.isFinite(effectiveRefundAmount) || effectiveRefundAmount <= 0) {
+      throw new AppError('Refund amount must be greater than zero.', 400);
+    }
+    if (effectiveRefundAmount > existingPayment.amount) {
+      throw new AppError(
+        `Refund amount (₹${effectiveRefundAmount}) cannot exceed paid amount (₹${existingPayment.amount}).`,
+        400
+      );
+    }
+
+    const nowDate = new Date();
+    const nowIso = nowDate.toISOString();
+    const refundRef = `RFD_${Date.now()}`;
+    const refundReasonText = reason || 'Order cancelled';
+
+    let refundedPayment: any = {
+      ...existingPayment,
+      paymentStatus: 'refunded',
+      refundReference: refundRef,
+      refundAmount: effectiveRefundAmount,
+      refundReason: refundReasonText,
+      refundedAt: nowIso,
+    };
+
+    if (mongoose.connection.readyState === 1) {
+      const dbUpdated = await PaymentModel.findOneAndUpdate(
+        { _id: existingPayment._id || existingPayment.id },
+        {
+          $set: {
+            paymentStatus: 'refunded',
+            refundReference: refundRef,
+            refundAmount: effectiveRefundAmount,
+            refundReason: refundReasonText,
+            refundedAt: nowDate,
+          },
+        },
+        { new: true }
+      ).lean();
+
+      if (dbUpdated) {
+        refundedPayment = { ...dbUpdated, id: dbUpdated._id ? dbUpdated._id.toString() : dbUpdated.id };
+      }
+
+      await Promise.all([
+        Order.findOneAndUpdate(
+          { orderNumber: existingPayment.orderNumber },
+          { $set: { paymentStatus: 'refunded' } }
+        ),
+        Invoice.findOneAndUpdate(
+          { orderNumber: existingPayment.orderNumber },
+          { $set: { paymentStatus: 'refunded' } }
+        ),
+      ]);
+    }
+
+    db.updateState((s) => {
+      const memPay = s.payments.find(
+        (p) => p.id === existingPayment.id || p.orderNumber === existingPayment.orderNumber
+      );
+      if (memPay) {
+        memPay.paymentStatus = 'refunded';
+        memPay.refundReference = refundRef;
+        memPay.refundAmount = effectiveRefundAmount;
+        memPay.refundReason = refundReasonText;
+        memPay.refundedAt = nowIso;
+      }
+
+      const memOrder = s.orders.find((o) => o.orderNumber === existingPayment.orderNumber);
+      if (memOrder) memOrder.paymentStatus = 'refunded';
+
+      const memInv = s.invoices.find((i) => i.orderNumber === existingPayment.orderNumber);
+      if (memInv) memInv.paymentStatus = 'refunded';
+    });
 
     db.logAudit(
       'PAYMENT_REFUNDED',
       actor,
-      `Refund of ₹${(refundedPayment as Payment).refundAmount} processed for order ${(refundedPayment as Payment).orderNumber}`
+      `Refund of ₹${effectiveRefundAmount} processed for order ${refundedPayment.orderNumber}`
     );
 
     eventBus.emitEvent(DOMAIN_EVENTS.PAYMENT_REFUNDED, {
       payment: refundedPayment,
       actor,
-      reason,
+      reason: refundReasonText,
     });
 
     return refundedPayment;
   },
 
-  async recordCollection(payload: { paymentId?: string; orderNumber?: string; collectedBy?: string }, actor = 'Staff') {
+  /**
+   * Record payment collection (counter cash / QR desk confirmation) directly in MongoDB + store
+   */
+  async recordCollection(
+    payload: { paymentId?: string; orderNumber?: string; collectedBy?: string },
+    actor = 'Admin'
+  ) {
     const { paymentId, orderNumber, collectedBy } = payload;
-    let updatedPayment: Payment | null = null;
-    const now = new Date().toISOString();
-
-    db.updateState((s) => {
-      const payment = s.payments.find((p) => (paymentId && p.id === paymentId) || (orderNumber && p.orderNumber === orderNumber));
-      if (payment) {
-        payment.paymentStatus = 'paid';
-        payment.collectedBy = collectedBy || actor;
-        payment.transactionDate = now;
-        updatedPayment = { ...payment };
-      }
-    });
-
-    if (!updatedPayment) {
+    const existingPayment = await findPaymentRecord({ paymentId, orderNumber });
+    if (!existingPayment) {
       throw new AppError('Payment record not found.', 404);
     }
-
-    if (mongoose.connection.readyState === 1) {
-      try {
-        await PaymentModel.findOneAndUpdate(
-          {
-            $or: [
-              ...(paymentId ? [{ id: paymentId }, ...(mongoose.Types.ObjectId.isValid(paymentId) ? [{ _id: paymentId }] : [])] : []),
-              ...(orderNumber ? [{ orderNumber }] : []),
-            ],
-          },
-          {
-            $set: {
-              paymentStatus: 'paid',
-              collectedBy: collectedBy || actor,
-              transactionDate: new Date(),
-            },
-          }
-        );
-      } catch (err: any) {
-        logger.warn(`[Payment] Atlas recordCollection sync failed: ${err?.message}`);
-      }
+    if (existingPayment.paymentStatus === 'paid') {
+      throw new AppError('Payment has already been marked as paid.', 400);
     }
 
-    db.logAudit('PAYMENT_COLLECTED', actor, `Payment for order ${orderNumber} marked as collected`);
+    const nowDate = new Date();
+    const nowIso = nowDate.toISOString();
+    const collector = collectedBy || actor;
+    let updatedPayment: any = {
+      ...existingPayment,
+      paymentStatus: 'paid',
+      collectedBy: collector,
+      transactionDate: nowIso,
+    };
+
+    if (mongoose.connection.readyState === 1) {
+      const dbUpdated = await PaymentModel.findOneAndUpdate(
+        { _id: existingPayment._id || existingPayment.id },
+        {
+          $set: {
+            paymentStatus: 'paid',
+            collectedBy: collector,
+            transactionDate: nowDate,
+          },
+        },
+        { new: true }
+      ).lean();
+
+      if (dbUpdated) {
+        updatedPayment = { ...dbUpdated, id: dbUpdated._id ? dbUpdated._id.toString() : dbUpdated.id };
+      }
+
+      await Invoice.findOneAndUpdate(
+        { orderNumber: existingPayment.orderNumber },
+        { $set: { paymentStatus: 'paid' } }
+      );
+    }
+
+    db.updateState((s) => {
+      const memPay = s.payments.find(
+        (p) => p.id === existingPayment.id || p.orderNumber === existingPayment.orderNumber
+      );
+      if (memPay) {
+        memPay.paymentStatus = 'paid';
+        memPay.collectedBy = collector;
+        memPay.transactionDate = nowIso;
+      }
+
+      const memInv = s.invoices.find((i) => i.orderNumber === existingPayment.orderNumber);
+      if (memInv) memInv.paymentStatus = 'paid';
+    });
+
+    db.logAudit('PAYMENT_COLLECTED', actor, `Payment for order ${updatedPayment.orderNumber} marked as collected`);
 
     eventBus.emitEvent(DOMAIN_EVENTS.PAYMENT_PAID, {
       payment: updatedPayment,
-      actor: collectedBy || actor,
+      actor: collector,
     });
 
     return updatedPayment;
-  },
-
-  async handleWebhookPaymentCaptured(eventPayload: any) {
-    const paymentEntity = eventPayload?.payload?.payment?.entity;
-    const orderId = paymentEntity?.notes?.orderId || paymentEntity?.notes?.order_id;
-    const gatewayPaymentId = paymentEntity?.id;
-    const amountInPaise = paymentEntity?.amount;
-
-    if (!orderId && !gatewayPaymentId) {
-      logger.warn('[Webhook] Captured event missing orderId or gatewayPaymentId');
-      return;
-    }
-
-    const state = db.getState();
-    const existingPayment = state.payments.find(
-      (p) => p.orderId === orderId || p.orderNumber === orderId || (gatewayPaymentId && p.gatewayTransactionReference === gatewayPaymentId)
-    );
-
-    if (existingPayment && existingPayment.paymentStatus === 'paid') {
-      logger.info(`[Webhook] Payment for order ${orderId} already marked as paid. Idempotent skip.`);
-      return existingPayment;
-    }
-
-    let updatedPayment: Payment | null = null;
-    const now = new Date().toISOString();
-
-    db.updateState((s) => {
-      const target = s.payments.find(
-        (p) => p.orderId === orderId || p.orderNumber === orderId || p.gatewayOrderId === paymentEntity?.order_id
-      );
-      if (target) {
-        target.paymentStatus = 'paid';
-        target.gatewayTransactionReference = gatewayPaymentId;
-        target.transactionDate = now;
-        if (amountInPaise) target.amountInPaise = amountInPaise;
-        updatedPayment = { ...target };
-      }
-    });
-
-    if (updatedPayment) {
-      if (mongoose.connection.readyState === 1) {
-        try {
-          await PaymentModel.findOneAndUpdate(
-            {
-              $or: [
-                ...(orderId ? [{ orderId }, { orderNumber: orderId }] : []),
-                ...(paymentEntity?.order_id ? [{ gatewayOrderId: paymentEntity.order_id }] : []),
-                ...(gatewayPaymentId ? [{ gatewayTransactionReference: gatewayPaymentId }] : []),
-              ],
-            },
-            {
-              $set: {
-                paymentStatus: 'paid',
-                gatewayTransactionReference: gatewayPaymentId,
-                transactionDate: new Date(),
-                ...(amountInPaise ? { amountInPaise } : {}),
-              },
-            }
-          );
-        } catch (err: any) {
-          logger.warn(`[Webhook] Atlas captured sync failed: ${err?.message}`);
-        }
-      }
-
-      db.logAudit('WEBHOOK_PAYMENT_CAPTURED', 'Razorpay Webhook', `Captured ₹${(updatedPayment as Payment).amount} for ${(updatedPayment as Payment).orderNumber}`);
-      eventBus.emitEvent(DOMAIN_EVENTS.PAYMENT_PAID, {
-        payment: updatedPayment,
-        actor: 'Razorpay Webhook',
-        gatewayTxn: gatewayPaymentId,
-      });
-    }
-
-    return updatedPayment;
-  },
-
-  async handleWebhookPaymentFailed(eventPayload: any) {
-    const paymentEntity = eventPayload?.payload?.payment?.entity;
-    const orderId = paymentEntity?.notes?.orderId || paymentEntity?.notes?.order_id;
-    const errorDescription = paymentEntity?.error_description || 'Payment rejected by bank';
-
-    db.updateState((s) => {
-      const target = s.payments.find((p) => p.orderId === orderId || p.orderNumber === orderId);
-      if (target) {
-        target.paymentStatus = 'failed';
-      }
-    });
-
-    if (mongoose.connection.readyState === 1 && orderId) {
-      try {
-        await PaymentModel.findOneAndUpdate(
-          { $or: [{ orderId }, { orderNumber: orderId }] },
-          { $set: { paymentStatus: 'failed' } }
-        );
-      } catch (err: any) {
-        logger.warn(`[Webhook] Atlas failed sync failed: ${err?.message}`);
-      }
-    }
-
-    eventBus.emitEvent(DOMAIN_EVENTS.PAYMENT_FAILED, {
-      orderId,
-      error: errorDescription,
-      actor: 'Razorpay Webhook',
-    });
   },
 
   async getReconciliationReport() {
+    if (mongoose.connection.readyState === 1) {
+      const [orderSummary, paymentGroups, discrepancyFacet] = await Promise.all([
+        Order.aggregate([
+          {
+            $group: {
+              _id: null,
+              totalOrders: { $sum: 1 },
+              totalOrderValue: { $sum: { $ifNull: ['$grandTotal', 0] } },
+            },
+          },
+        ]),
+        PaymentModel.aggregate([
+          {
+            $group: {
+              _id: { status: '$paymentStatus', method: '$paymentMethod' },
+              count: { $sum: 1 },
+              amount: { $sum: { $ifNull: ['$amount', 0] } },
+              refundAmount: { $sum: { $ifNull: ['$refundAmount', '$amount'] } },
+            },
+          },
+        ]),
+        Order.aggregate([
+          {
+            $lookup: {
+              from: PaymentModel.collection.name,
+              localField: 'orderNumber',
+              foreignField: 'orderNumber',
+              as: 'payDocs',
+            },
+          },
+          { $addFields: { payDoc: { $arrayElemAt: ['$payDocs', 0] } } },
+          {
+            $match: {
+              $or: [
+                { payDoc: null },
+                { paymentStatus: 'paid', 'payDoc.paymentStatus': { $ne: 'paid' } },
+                {
+                  $expr: {
+                    $gt: [
+                      { $abs: { $subtract: [{ $ifNull: ['$grandTotal', 0] }, { $ifNull: ['$payDoc.amount', 0] }] } },
+                      0.01,
+                    ],
+                  },
+                },
+              ],
+            },
+          },
+          { $sort: { createdAt: -1 } },
+          {
+            $facet: {
+              totalCount: [{ $count: 'count' }],
+              items: [
+                { $limit: 500 },
+                {
+                  $project: {
+                    _id: 0,
+                    orderNumber: 1,
+                    orderAmount: '$grandTotal',
+                    orderPaymentStatus: '$paymentStatus',
+                    paymentAmount: '$payDoc.amount',
+                    paymentStatus: '$payDoc.paymentStatus',
+                    hasPayment: { $ne: [{ $ifNull: ['$payDoc', null] }, null] },
+                  },
+                },
+              ],
+            },
+          },
+        ]),
+      ]);
+
+      let totalPaidAmount = 0;
+      let upiVerifiedCount = 0;
+      let upiVerifiedAmount = 0;
+      let codCollectedCount = 0;
+      let codCollectedAmount = 0;
+      let pendingUpiVerificationCount = 0;
+      let refundedCount = 0;
+      let totalRefundedAmount = 0;
+
+      for (const grp of paymentGroups) {
+        const status = grp?._id?.status;
+        const method = grp?._id?.method;
+        const count = grp?.count || 0;
+        const amount = grp?.amount || 0;
+        if (status === 'paid') {
+          totalPaidAmount += amount;
+          if (method === 'upi' || method === 'qr') {
+            upiVerifiedCount += count;
+            upiVerifiedAmount += amount;
+          } else if (method === 'cod') {
+            codCollectedCount += count;
+            codCollectedAmount += amount;
+          }
+        } else if (status === 'awaiting_verification') {
+          pendingUpiVerificationCount += count;
+        } else if (status === 'refunded') {
+          refundedCount += count;
+          totalRefundedAmount += grp?.refundAmount || 0;
+        }
+      }
+
+      const rawItems = discrepancyFacet?.[0]?.items || [];
+      const discrepancies = rawItems.map((row: any) => {
+        if (!row.hasPayment) {
+          return {
+            orderNumber: row.orderNumber,
+            issue: 'Missing payment record',
+            orderAmount: row.orderAmount,
+          };
+        }
+        if (row.orderPaymentStatus === 'paid' && row.paymentStatus !== 'paid') {
+          return {
+            orderNumber: row.orderNumber,
+            issue: `Status mismatch: Order is '${row.orderPaymentStatus}' but Payment is '${row.paymentStatus}'`,
+            orderAmount: row.orderAmount,
+            paymentAmount: row.paymentAmount,
+          };
+        }
+        return {
+          orderNumber: row.orderNumber,
+          issue: `Amount discrepancy: Order ₹${row.orderAmount} != Payment ₹${row.paymentAmount}`,
+          orderAmount: row.orderAmount,
+          paymentAmount: row.paymentAmount,
+        };
+      });
+
+      const discrepancyCount = discrepancyFacet?.[0]?.totalCount?.[0]?.count ?? discrepancies.length;
+
+      return {
+        totalOrders: orderSummary?.[0]?.totalOrders || 0,
+        totalOrderValue: orderSummary?.[0]?.totalOrderValue || 0,
+        totalPaidAmount,
+        upiVerifiedCount,
+        upiVerifiedAmount,
+        codCollectedCount,
+        codCollectedAmount,
+        pendingUpiVerificationCount,
+        refundedCount,
+        totalRefundedAmount,
+        discrepancyCount,
+        discrepancies,
+        generatedAt: new Date().toISOString(),
+      };
+    }
+
     const state = db.getState();
     const orders = state.orders;
     const payments = state.payments;
 
     const totalOrders = orders.length;
-    const totalOrderValue = orders.reduce((sum, o) => sum + o.grandTotal, 0);
+    const totalOrderValue = orders.reduce((sum, o) => sum + (o.grandTotal || 0), 0);
 
     const paidPayments = payments.filter((p) => p.paymentStatus === 'paid');
-    const totalPaidAmount = paidPayments.reduce((sum, p) => sum + p.amount, 0);
+    const totalPaidAmount = paidPayments.reduce((sum, p) => sum + (p.amount || 0), 0);
 
-    const onlineCaptured = paidPayments.filter((p) => p.paymentMethod === 'online');
+    const upiVerified = paidPayments.filter((p) => p.paymentMethod === 'upi' || p.paymentMethod === 'qr');
     const codCollected = paidPayments.filter((p) => p.paymentMethod === 'cod');
-    const upiVerified = paidPayments.filter((p) => p.paymentMethod === 'upi');
 
     const pendingUpi = payments.filter((p) => p.paymentStatus === 'awaiting_verification');
     const refundedPayments = payments.filter((p) => p.paymentStatus === 'refunded');
-    const totalRefundedAmount = refundedPayments.reduce((sum, p) => sum + (p.refundAmount || p.amount), 0);
+    const totalRefundedAmount = refundedPayments.reduce((sum, p) => sum + (p.refundAmount || p.amount || 0), 0);
 
-    // Identify discrepancies
+    const paymentByOrderMap = new Map<string, any>();
+    for (const p of payments) {
+      if (p.orderId) paymentByOrderMap.set(String(p.orderId), p);
+      if (p.orderNumber) paymentByOrderMap.set(p.orderNumber, p);
+    }
+
     const discrepancies: any[] = [];
     for (const order of orders) {
-      const payment = payments.find((p) => p.orderId === order.id);
+      const payment = paymentByOrderMap.get(String(order.id)) || paymentByOrderMap.get(order.orderNumber);
       if (!payment) {
         discrepancies.push({
           orderNumber: order.orderNumber,
@@ -820,7 +932,7 @@ export const paymentsService = {
           orderAmount: order.grandTotal,
           paymentAmount: payment.amount,
         });
-      } else if (Math.abs(order.grandTotal - payment.amount) > 0.01) {
+      } else if (Math.abs((order.grandTotal || 0) - (payment.amount || 0)) > 0.01) {
         discrepancies.push({
           orderNumber: order.orderNumber,
           issue: `Amount discrepancy: Order ₹${order.grandTotal} != Payment ₹${payment.amount}`,
@@ -834,12 +946,10 @@ export const paymentsService = {
       totalOrders,
       totalOrderValue,
       totalPaidAmount,
-      onlineCapturedCount: onlineCaptured.length,
-      onlineCapturedAmount: onlineCaptured.reduce((sum, p) => sum + p.amount, 0),
-      codCollectedCount: codCollected.length,
-      codCollectedAmount: codCollected.reduce((sum, p) => sum + p.amount, 0),
       upiVerifiedCount: upiVerified.length,
-      upiVerifiedAmount: upiVerified.reduce((sum, p) => sum + p.amount, 0),
+      upiVerifiedAmount: upiVerified.reduce((sum, p) => sum + (p.amount || 0), 0),
+      codCollectedCount: codCollected.length,
+      codCollectedAmount: codCollected.reduce((sum, p) => sum + (p.amount || 0), 0),
       pendingUpiVerificationCount: pendingUpi.length,
       refundedCount: refundedPayments.length,
       totalRefundedAmount,

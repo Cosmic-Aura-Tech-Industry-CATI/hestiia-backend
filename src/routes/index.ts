@@ -4,7 +4,6 @@ import { Router } from 'express';
 import adminRouter from '../api/admin/admin.router.js';
 import staffRouter from '../api/staff/staff.router.js';
 import customerRouter from '../api/customer/customer.router.js';
-import webhooksRouter from '../api/webhooks/webhooks.router.js';
 
 // Modular Feature Routers for Canonical /api/v1/<module> Endpoints
 import authRouter from '../modules/auth/auth.router.js';
@@ -23,8 +22,6 @@ import settingsRouter from '../modules/settings/settings.router.js';
 import reportsRouter from '../modules/reports/reports.router.js';
 import analyticsRouter from '../modules/analytics/routes/analytics.routes.js';
 import { uploadRouter } from '../modules/upload/index.js';
-import { publicEventsRouter } from '../modules/events/routes/event.routes.js';
-import { publicInquiryRouter } from '../modules/events/routes/eventInquiry.routes.js';
 import wishlistRouter from '../modules/wishlist/routes/wishlist.routes.js';
 import { cartRouter } from '../modules/cart/index.js';
 import { customerGalleryRouter } from '../modules/gallery/gallery.router.js';
@@ -56,10 +53,7 @@ mainRouter.use('/api/v1/staff', staffRouter);
 // Customer Storefront & Public Operations
 mainRouter.use('/api/v1/customer', customerRouter);
 
-// External Payment Gateway Webhooks
-mainRouter.use('/api/v1/webhooks', webhooksRouter);
-
-// Central Authentication Router (/login, /admin/login, /staff/login, /refresh, /logout)
+// Central Authentication Router (/login, /admin/login, /staff/login, /verify-otp, /refresh, /logout)
 mainRouter.use('/api/v1/auth', authRouter);
 
 // ============================================================================
@@ -88,8 +82,6 @@ mainRouter.use('/api/v1/tax', taxRouter);
 mainRouter.use('/api/v1/customers', customersRouter);
 mainRouter.use('/api/v1/party', partyRouter);
 mainRouter.use('/api/v1/promotions', promotionsRouter);
-mainRouter.use('/api/v1/events', publicEventsRouter);
-mainRouter.use('/api/v1/event-inquiries', publicInquiryRouter);
 mainRouter.use('/api/v1/wishlist', wishlistRouter);
 mainRouter.use('/api/v1/gallery', customerGalleryRouter);
 mainRouter.use('/api/v1/contact', contactRouter);
