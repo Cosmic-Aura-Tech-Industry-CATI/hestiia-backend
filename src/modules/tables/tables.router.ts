@@ -42,13 +42,6 @@ router.patch(
   controller.updateTable
 );
 
-router.put(
-  '/:id',
-  protect,
-  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'),
-  controller.updateTable
-);
-
 router.delete(
   '/:id',
   protect,

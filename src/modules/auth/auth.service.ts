@@ -575,6 +575,72 @@ export const authService = {
   },
 
   /**
+   * Authenticated Password Change: Verifies current password, updates hash, and rotates tokenVersion
+   */
+  async changePassword(userId: string, currentPassword?: string, newPassword?: string, ip = 'unknown') {
+    if (!currentPassword || !newPassword) {
+      throw new AppError('Current password and new password are required.', 400);
+    }
+
+    if (newPassword.length < 8) {
+      throw new AppError('New password must be at least 8 characters long.', 400);
+    }
+
+    let userEmail = '';
+
+    if (mongoose.connection.readyState === 1) {
+      const user = await userRepository.findById(userId, true);
+      if (!user || user.status === 'INACTIVE') {
+        throw new AppError('Associated account not found or has been deactivated.', 404);
+      }
+
+      const isCurrentValid = await user.comparePassword(currentPassword);
+      if (!isCurrentValid) {
+        throw new AppError('Current password is incorrect.', 400);
+      }
+
+      user.password = newPassword;
+      user.tokenVersion = (user.tokenVersion || 0) + 1;
+      await user.save();
+      userEmail = user.email;
+    }
+
+    // Sync / fallback with in-memory store
+    const saltRounds = Number(BCRYPT_SALT_ROUNDS) || 12;
+    const storeUser = db.getState().users.find(
+      (u) => u.id === userId || (userEmail && u.email.toLowerCase() === userEmail.toLowerCase())
+    );
+
+    if (!userEmail) {
+      if (!storeUser || !storeUser.active) {
+        throw new AppError('Associated account not found or has been deactivated.', 404);
+      }
+      if (!bcrypt.compareSync(currentPassword, storeUser.passwordHash)) {
+        throw new AppError('Current password is incorrect.', 400);
+      }
+      userEmail = storeUser.email;
+    }
+
+    if (storeUser) {
+      const newHash = bcrypt.hashSync(newPassword, saltRounds);
+      db.updateState((s) => {
+        const target = s.users.find((u) => u.id === storeUser.id);
+        if (target) {
+          target.passwordHash = newHash;
+          target.tokenVersion = (target.tokenVersion || 0) + 1;
+        }
+      });
+    }
+
+    db.logAudit('PASSWORD_CHANGED', userEmail || userId, 'Password updated successfully', ip);
+
+    return {
+      success: true,
+      message: 'Password updated successfully.',
+    };
+  },
+
+  /**
    * User Management: Create new user (Admin Only)
    */
   async createUser(

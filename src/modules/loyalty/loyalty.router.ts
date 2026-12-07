@@ -9,7 +9,6 @@ const router = Router();
 router.get('/rewards', controller.getRewardsCatalog);
 router.get('/status', controller.getStatus);
 router.get('/profile', optionalAuth, guestIdentityMiddleware, controller.getMyProfile);
-router.get('/me', optionalAuth, guestIdentityMiddleware, controller.getMyProfile);
 router.post('/redeem', optionalAuth, guestIdentityMiddleware, controller.redeemPoints);
 router.post('/vouchers/redeem', optionalAuth, guestIdentityMiddleware, controller.redeemVoucher);
 

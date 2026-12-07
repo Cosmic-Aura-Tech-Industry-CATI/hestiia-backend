@@ -65,12 +65,6 @@ router.post(
   controller.clockOut
 );
 
-router.post(
-  '/shifts/:id/clock-out',
-  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF', 'CHEF', 'DELIVERY'),
-  controller.clockOut
-);
-
 router.get(
   '/shifts/active',
   restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF'),

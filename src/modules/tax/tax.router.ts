@@ -31,12 +31,5 @@ router.patch(
   controller.updateConfig
 );
 
-router.put(
-  '/config',
-  protect,
-  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'),
-  controller.updateConfig
-);
-
 export default router;
 export const taxRouter = router;
