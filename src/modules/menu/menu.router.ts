@@ -32,7 +32,6 @@ router.patch('/admin/:id/availability', protect, managers, menuController.toggle
 // ==========================================
 // 5. UPDATE DISH
 // ==========================================
-router.put('/admin/:id', protect, managers, menuController.updateDish);
 router.patch('/admin/:id', protect, managers, menuController.updateDish);
 
 // ==========================================

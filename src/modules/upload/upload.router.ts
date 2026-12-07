@@ -13,7 +13,6 @@ router.get('/status', uploadController.getStatus);
 
 // Single file upload (accepts field 'image')
 router.post('/', upload.single('image'), uploadController.uploadImage);
-router.post('/single', upload.single('image'), uploadController.uploadImage);
 
 // Multi-file upload (up to 10 images)
 router.post('/multiple', upload.array('images', 10), uploadController.uploadMultiple);

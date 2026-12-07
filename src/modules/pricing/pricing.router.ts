@@ -6,7 +6,6 @@ const router = Router();
 
 // 1. Public Endpoints
 router.post('/calculate', controller.calculateBillQuote);
-router.post('/quote', controller.calculateBillQuote);
 router.get('/rules', controller.getPublicPricingRules);
 router.get('/tax-estimate', controller.getTaxEstimate);
 router.get('/status', controller.getStatus);

@@ -1,12 +1,11 @@
 import { Router } from 'express';
-import { protect, restrictTo } from '../../shared/middlewares/auth.middleware.js';
+import { protect, optionalAuth, restrictTo } from '../../shared/middlewares/auth.middleware.js';
+import { guestIdentityMiddleware } from '../wishlist/middleware/guestIdentity.middleware.js';
 import * as invoicesController from './invoices.controller.js';
 
 const router = Router();
 
-router.use(protect);
-router.use(restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'));
-router.get('/', invoicesController.getInvoices);
-router.get('/:identifier', invoicesController.getInvoiceDetails);
+router.get('/', protect, restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'), invoicesController.getInvoices);
+router.get('/:identifier', optionalAuth, guestIdentityMiddleware, invoicesController.getInvoiceDetails);
 
 export default router;

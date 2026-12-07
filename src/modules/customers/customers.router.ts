@@ -17,7 +17,6 @@ router.post('/', restrictTo('SUPERADMIN', 'MANAGER'), customersController.create
 // 3. Single Customer Operations
 router.get('/:id', restrictTo('SUPERADMIN', 'MANAGER'), customersController.getCustomerById);
 router.patch('/:id', restrictTo('SUPERADMIN', 'MANAGER'), customersController.updateCustomer);
-router.put('/:id', restrictTo('SUPERADMIN', 'MANAGER'), customersController.updateCustomer);
 router.delete('/:id', restrictTo('SUPERADMIN'), customersController.deleteCustomer);
 
 export default router;

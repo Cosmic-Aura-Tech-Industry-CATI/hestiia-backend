@@ -43,12 +43,4 @@ adminGalleryRouter.get('/customer-uploads/:id', mediaModerationController.getCus
 adminGalleryRouter.patch('/customer-uploads/:id/moderate', mediaModerationController.moderateUpload);
 adminGalleryRouter.delete('/customer-uploads/:id', mediaModerationController.deleteCustomerUpload);
 
-// ==========================================
-// 4. BACKWARD COMPATIBILITY ALIASES
-// ==========================================
-adminGalleryRouter.get('/all', galleryController.getAdminPhotos);
-adminGalleryRouter.post('/', officialPhotoUpload, galleryController.uploadOfficialPhoto);
-adminGalleryRouter.put('/:id', galleryController.updatePhoto);
-adminGalleryRouter.delete('/:id', galleryController.deletePhoto);
-
 export default adminGalleryRouter;

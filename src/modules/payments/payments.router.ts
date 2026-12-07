@@ -7,7 +7,6 @@ const router = Router();
 
 // Customer / Public QR Payment Endpoints (UPI QR Only — Razorpay removed)
 router.post('/qr', optionalAuth, guestIdentityMiddleware, paymentsController.generateQrPayment);
-router.get('/qr/:orderId', optionalAuth, guestIdentityMiddleware, paymentsController.generateQrPayment);
 router.post('/manual-upi', optionalAuth, guestIdentityMiddleware, paymentsController.submitManualUpi);
 
 // Protected Admin Payment Operations

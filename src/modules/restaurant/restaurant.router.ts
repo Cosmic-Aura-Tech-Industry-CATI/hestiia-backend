@@ -6,7 +6,6 @@ const router = Router();
 
 // 1. Public Endpoints (Diners & Online Storefront)
 router.get('/', controller.getPublicProfile);
-router.get('/info', controller.getPublicProfile);
 router.get('/status', controller.getOperationalStatus);
 
 // 2. Protected Admin Configuration Endpoints (Admin / Manager only)
@@ -16,21 +15,9 @@ router.get(
   restrictTo('SUPERADMIN', 'MANAGER'),
   controller.getAdminDetails
 );
-router.get(
-  '/details',
-  protect,
-  restrictTo('SUPERADMIN', 'MANAGER'),
-  controller.getAdminDetails
-);
 
 // Kitchen Rush Emergency Killswitch (Order Acceptance)
 router.patch(
-  '/orders-toggle',
-  protect,
-  restrictTo('SUPERADMIN', 'MANAGER', 'STAFF'),
-  controller.toggleOrderAcceptance
-);
-router.post(
   '/orders-toggle',
   protect,
   restrictTo('SUPERADMIN', 'MANAGER', 'STAFF'),
@@ -44,21 +31,9 @@ router.patch(
   restrictTo('SUPERADMIN', 'MANAGER', 'STAFF'),
   controller.toggleTableReservation
 );
-router.post(
-  '/reservations-toggle',
-  protect,
-  restrictTo('SUPERADMIN', 'MANAGER', 'STAFF'),
-  controller.toggleTableReservation
-);
 
 // Full Restaurant Profile & Operating Hours Configuration (Superadmin & Manager)
 router.patch(
-  '/',
-  protect,
-  restrictTo('SUPERADMIN', 'MANAGER'),
-  controller.updateRestaurant
-);
-router.put(
   '/',
   protect,
   restrictTo('SUPERADMIN', 'MANAGER'),

@@ -7,7 +7,6 @@ const router = Router();
 
 // 1. Public Endpoints (Static routes first)
 router.get('/serviceability', controller.checkServiceability);
-router.post('/check', controller.checkServiceability);
 router.get('/zones', controller.getDeliveryZones);
 router.get('/status', controller.getStatus);
 
@@ -26,9 +25,8 @@ router.get(
   controller.getAllDeliveries
 );
 
-// 3. Verified Customer Tracking Routes (guest cookie/header, tracking token, or phone proof)
+// 3. Verified Customer Tracking Route (guest cookie/header, tracking token, or phone proof)
 router.get('/track/:orderNumber', optionalAuth, guestIdentityMiddleware, controller.getDeliveryByOrder);
-router.get('/:orderNumber', optionalAuth, guestIdentityMiddleware, controller.getDeliveryByOrder);
 
 router.post(
   '/:orderNumber/assign',
