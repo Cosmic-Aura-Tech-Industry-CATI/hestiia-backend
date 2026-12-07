@@ -15,9 +15,6 @@ customerGalleryRouter.get('/sections', mediaCategoryController.getPublicSections
 customerGalleryRouter.get('/photos', galleryController.getPublicPhotos);
 customerGalleryRouter.get('/photos/:id', galleryController.getPublicPhotoById);
 
-// Root alias: GET /api/v1/gallery -> list public photos
-customerGalleryRouter.get('/', galleryController.getPublicPhotos);
-
 // ==========================================
 // 2. GUEST CUSTOMER UPLOAD SYSTEM
 // ==========================================

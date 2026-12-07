@@ -180,6 +180,17 @@ export const resetPassword = catchAsync(async (req: AuthenticatedRequest, res: R
 });
 
 /**
+ * Change Password for authenticated admin or staff user
+ */
+export const changePassword = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
+  const { currentPassword, newPassword } = req.body;
+  const ip = req.ip || req.socket.remoteAddress || 'unknown';
+
+  const result = await defaultAuthService.changePassword(req.user!.id, currentPassword, newPassword, ip);
+  res.status(200).json(result);
+});
+
+/**
  * ============================================================================
  * USER MANAGEMENT CONTROLLER HANDLERS (SUPERADMIN ONLY)
  * ============================================================================

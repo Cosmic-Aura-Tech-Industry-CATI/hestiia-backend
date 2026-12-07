@@ -1,9 +1,8 @@
 import { Router } from 'express';
 
-// Primary Tier Routers
+// Primary Auth & Staff Portal Routers
 import adminRouter from '../api/admin/admin.router.js';
 import staffRouter from '../api/staff/staff.router.js';
-import customerRouter from '../api/customer/customer.router.js';
 
 // Modular Feature Routers for Canonical /api/v1/<module> Endpoints
 import authRouter from '../modules/auth/auth.router.js';
@@ -24,7 +23,7 @@ import analyticsRouter from '../modules/analytics/routes/analytics.routes.js';
 import { uploadRouter } from '../modules/upload/index.js';
 import wishlistRouter from '../modules/wishlist/routes/wishlist.routes.js';
 import { cartRouter } from '../modules/cart/index.js';
-import { customerGalleryRouter } from '../modules/gallery/gallery.router.js';
+import galleryRouter from '../modules/gallery/gallery.router.js';
 import { auditRouter } from '../modules/audit/index.js';
 import { conversationsRouter } from '../modules/conversations/index.js';
 import { contactRouter } from '../modules/contact/index.js';
@@ -41,19 +40,16 @@ import { notificationsRouter } from '../modules/notifications/index.js';
 const mainRouter = Router();
 
 // ============================================================================
-// 1. PRIMARY ROLE-BASED V1 NAMESPACES
+// 1. PORTAL AUTHENTICATION & STAFF OPERATIONS
 // ============================================================================
 
-// Admin Management Portal (includes dedicated Admin Login: /api/v1/admin/auth/login)
+// Dedicated Admin Authentication (/api/v1/admin/auth/*)
 mainRouter.use('/api/v1/admin', adminRouter);
 
-// Staff Operations Portal (includes dedicated Staff Login: /api/v1/staff/auth/login)
+// Dedicated Staff Authentication & Operations (/api/v1/staff/auth/*, /kitchen/*, /shifts/*, /members/*)
 mainRouter.use('/api/v1/staff', staffRouter);
 
-// Customer Storefront & Public Operations
-mainRouter.use('/api/v1/customer', customerRouter);
-
-// Central Authentication Router (/login, /admin/login, /staff/login, /verify-otp, /refresh, /logout)
+// System Password Recovery & Initial Superadmin Bootstrap (/api/v1/auth/*)
 mainRouter.use('/api/v1/auth', authRouter);
 
 // ============================================================================
@@ -83,7 +79,7 @@ mainRouter.use('/api/v1/customers', customersRouter);
 mainRouter.use('/api/v1/party', partyRouter);
 mainRouter.use('/api/v1/promotions', promotionsRouter);
 mainRouter.use('/api/v1/wishlist', wishlistRouter);
-mainRouter.use('/api/v1/gallery', customerGalleryRouter);
+mainRouter.use('/api/v1/gallery', galleryRouter);
 mainRouter.use('/api/v1/contact', contactRouter);
 mainRouter.use('/api/v1/conversations', conversationsRouter);
 mainRouter.use('/api/v1/loyalty', loyaltyRouter);
