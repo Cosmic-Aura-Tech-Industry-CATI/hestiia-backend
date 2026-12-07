@@ -21,7 +21,6 @@ export const analyticsPaymentsService = {
     let cancelledOrRefundedPayments = 0;
 
     const paymentMethodDistribution = {
-      online: 0,
       upi: 0,
       cod: 0,
     };
@@ -37,8 +36,7 @@ export const analyticsPaymentsService = {
 
     payments.forEach((p) => {
       // Payment method breakdown
-      if (p.paymentMethod === 'online') paymentMethodDistribution.online++;
-      else if (p.paymentMethod === 'upi') paymentMethodDistribution.upi++;
+      if (p.paymentMethod === 'upi') paymentMethodDistribution.upi++;
       else if (p.paymentMethod === 'cod') paymentMethodDistribution.cod++;
 
       const bucketKey = formatDateBucket(p.transactionDate, dateRange.groupBy);

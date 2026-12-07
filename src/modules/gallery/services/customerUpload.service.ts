@@ -40,8 +40,10 @@ export const customerUploadService = {
       }
     }
 
-    // 2. Storage upload
-    const uploadResult = await storageService.uploadFile(file, 'restaurant/gallery/customer');
+    // 2. Storage upload (quarantine local customer uploads outside static /uploads until moderated)
+    const uploadResult = await storageService.uploadFile(file, 'restaurant/gallery/customer', {
+      quarantineLocal: true,
+    });
 
     // 3. Document Creation (Pending Moderation)
     const now = new Date().toISOString();
@@ -91,9 +93,14 @@ export const customerUploadService = {
       `Submitted photo #${mediaRecord.id} with caption: "${validCaption.slice(0, 30)}..."`
     );
 
+    const publicPreviewUrl =
+      mediaRecord.storageProvider === 'local' && mediaRecord.publicId?.startsWith('quarantine_')
+        ? '/gallery/pending-moderation'
+        : mediaRecord.imageUrl;
+
     return {
       id: mediaRecord.id,
-      imageUrl: mediaRecord.imageUrl,
+      imageUrl: publicPreviewUrl,
       caption: mediaRecord.caption,
       moderationStatus: mediaRecord.moderationStatus,
       createdAt: mediaRecord.createdAt,
@@ -109,18 +116,18 @@ export const customerUploadService = {
     }
 
     let items: IMedia[] = [];
+    let queriedMongo = false;
     if (mongoose.connection.readyState === 1) {
       try {
         const docs = await Media.find({ guestId }).sort({ createdAt: -1 }).lean();
-        if (docs && docs.length > 0) {
-          items = docs.map((d: any) => ({ ...d, id: String(d._id) }));
-        }
+        items = docs.map((d: any) => ({ ...d, id: String(d._id) }));
+        queriedMongo = true;
       } catch {
         // fallback
       }
     }
 
-    if (items.length === 0) {
+    if (!queriedMongo) {
       const state = db.getState() as any;
       const all: IMedia[] = state.media || [];
       items = all.filter((m) => m.guestId === guestId);
@@ -128,7 +135,10 @@ export const customerUploadService = {
 
     return items.map((m) => ({
       id: m.id,
-      imageUrl: m.imageUrl,
+      imageUrl:
+        m.storageProvider === 'local' && m.publicId?.startsWith('quarantine_')
+          ? '/gallery/pending-moderation'
+          : m.imageUrl,
       caption: m.caption,
       moderationStatus: m.moderationStatus,
       publicationStatus: m.publicationStatus,
@@ -148,14 +158,14 @@ export const customerUploadService = {
     let targetMedia: IMedia | null = null;
     if (mongoose.connection.readyState === 1) {
       try {
-        const doc = await Media.findById(mediaId).lean();
-        if (doc) targetMedia = { ...doc, id: String(doc._id) } as any;
+        if (mongoose.Types.ObjectId.isValid(mediaId)) {
+          const doc = await Media.findById(mediaId).lean();
+          if (doc) targetMedia = { ...doc, id: String(doc._id) } as any;
+        }
       } catch {
         // fallback
       }
-    }
-
-    if (!targetMedia) {
+    } else {
       const state = db.getState() as any;
       const all: IMedia[] = state.media || [];
       targetMedia = all.find((m) => m.id === mediaId || (m as any)._id === mediaId) || null;

@@ -18,12 +18,10 @@ const auditLogSchema = new Schema<IAuditLogDocument>(
     action: {
       type: String,
       required: true,
-      index: true,
     },
     user: {
       type: String,
       required: true,
-      index: true,
     },
     details: {
       type: String,
@@ -54,7 +52,7 @@ const auditLogSchema = new Schema<IAuditLogDocument>(
 
 auditLogSchema.index({ createdAt: -1 });
 auditLogSchema.index({ action: 1, createdAt: -1 });
-auditLogSchema.index({ actor: 1, createdAt: -1 });
+auditLogSchema.index({ user: 1, createdAt: -1 });
 
 export const AuditLog =
   (mongoose.models.AuditLog as IAuditLogModel) ||

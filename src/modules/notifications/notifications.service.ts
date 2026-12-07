@@ -1,126 +1,439 @@
 import mongoose from 'mongoose';
 import { Notification } from './notification.model.js';
-import { db } from '../../shared/config/store.js';
-import { emailService } from '../../infrastructure/email/emailService.js';
-import { smsService } from '../../infrastructure/sms/smsService.js';
 import { broadcast } from '../../sockets/socketServer.js';
 import { AppError } from '../../shared/utils/appError.js';
-import type {
-  INotificationItem,
-  CreateNotificationDTO,
-  NotificationQuery,
+import {
+  ALLOWED_NOTIFICATION_CATEGORIES,
+  type INotificationItem,
+  type CreateNotificationDTO,
+  type NotificationCategory,
+  type NotificationQuery,
+  type NotificationRecipientType,
 } from './notifications.interface.js';
 
 let inMemoryNotifications: INotificationItem[] = [];
 
+const ALLOWED_SET = new Set<string>(ALLOWED_NOTIFICATION_CATEGORIES);
+const DEFAULT_OPS_RECIPIENTS: NotificationRecipientType[] = ['admin', 'staff', 'operations'];
+
+function resolveAllowedCategory(
+  category?: string,
+  metadata?: Record<string, any>
+): NotificationCategory | null {
+  const candidates = [category, metadata?.notificationType, metadata?.category];
+  for (const cand of candidates) {
+    if (typeof cand === 'string') {
+      const clean = cand.trim() as NotificationCategory;
+      if (ALLOWED_SET.has(clean)) return clean;
+    }
+  }
+  return null;
+}
+
+function resolveTargetCategories(raw?: string): NotificationCategory[] {
+  if (!raw || String(raw).trim() === '' || String(raw).trim() === 'all') {
+    return [...ALLOWED_NOTIFICATION_CATEGORIES];
+  }
+  const clean = String(raw).trim();
+  if (clean === 'inquiry' || clean === 'inquiries') {
+    return ['contact_inquiry', 'party_inquiry', 'booking_inquiry'];
+  }
+  if (ALLOWED_SET.has(clean)) {
+    return [clean as NotificationCategory];
+  }
+  throw new AppError(
+    `Invalid notification category '${clean}'. Allowed categories: order, contact_inquiry, party_inquiry, booking_inquiry, inquiry.`,
+    400
+  );
+}
+
+function buildCategoryMongoMatch(categories: NotificationCategory[]) {
+  return {
+    $or: [
+      { category: { $in: categories } },
+      { 'metadata.notificationType': { $in: categories } },
+    ],
+  };
+}
+
+function formatNotification(n: any) {
+  const resolvedCategory = resolveAllowedCategory(n?.category, n?.metadata) || n?.category;
+  const details = n?.metadata || {};
+  return {
+    ...n,
+    id: n?._id ? n._id.toString() : n?.id,
+    category: resolvedCategory,
+    ...(resolvedCategory === 'order' ? { orderDetails: details } : {}),
+    ...(resolvedCategory && resolvedCategory !== 'order' ? { inquiryDetails: details } : {}),
+  };
+}
+
 export const notificationsService = {
   /**
-   * Dispatches alerts when a customer places an order
+   * Dispatches complete customer food order details to Admin & Staff notification feeds
    */
   async notifyOrderCreated(order: any) {
-    try {
-      await emailService.sendAdminOrderAlert(order);
-    } catch {}
+    const orderId = order?.id || (order?._id ? String(order._id) : '');
+    const orderNumber = String(order?.orderNumber || '').trim();
+    const invoiceNumber = String(order?.invoiceNumber || '').trim();
+    const customerName = String(order?.customerName || 'Guest Customer').trim();
+    const customerPhone = String(order?.customerPhone || '').trim();
+    const customerEmail = order?.customerEmail ? String(order.customerEmail).trim() : '';
+    const fulfillmentType = String(order?.fulfillmentType || 'delivery').trim();
+    const deliveryAddress = String(order?.deliveryAddress || '').trim();
+    const paymentMethod = String(order?.paymentMethod || 'cod').trim();
+    const paymentStatus = String(order?.paymentStatus || 'pending').trim();
+    const orderStatus = String(order?.orderStatus || 'pending').trim();
+    const notes = String(order?.notes || '').trim();
 
-    try {
-      if (order.customerPhone) {
-        await smsService.sendOrderSMS(order.customerPhone, `Your Hestiia order #${order.orderNumber} is confirmed!`);
-      }
-    } catch {}
+    const items = Array.isArray(order?.items)
+      ? order.items.map((item: any) => ({
+          dishId: item?.dishId ? String(item.dishId) : '',
+          name: String(item?.name || 'Item'),
+          price: Number(item?.price ?? 0),
+          priceInPaise: item?.priceInPaise,
+          quantity: Number(item?.quantity ?? 1),
+          total: Number(item?.total ?? 0),
+          totalInPaise: item?.totalInPaise,
+          image: item?.image || '/uploads/menu/default-dish.webp',
+        }))
+      : [];
+
+    const subtotal = Number(order?.subtotal ?? 0);
+    const discountAmount = Number(order?.discountAmount ?? 0);
+    const taxAmount = Number(order?.taxAmount ?? 0);
+    const deliveryCharge = Number(order?.deliveryCharge ?? 0);
+    const grandTotal = Number(order?.grandTotal ?? 0);
+
+    const itemLines = items.map((i: any) => `${i.name} x${i.quantity} (₹${i.total})`).join(', ');
+    const message = [
+      `Customer: ${customerName}${customerPhone ? ` (${customerPhone})` : ''}${customerEmail ? ` | Email: ${customerEmail}` : ''}`,
+      `Fulfillment: ${fulfillmentType.toUpperCase()}${deliveryAddress ? ` | Address: ${deliveryAddress}` : ''}`,
+      `Items (${items.length}): ${itemLines || 'N/A'}`,
+      `Totals: Subtotal ₹${subtotal}, Discount ₹${discountAmount}, Tax ₹${taxAmount}, Delivery ₹${deliveryCharge}, Grand Total ₹${grandTotal}`,
+      `Payment: ${paymentMethod.toUpperCase()} (${paymentStatus}) | Status: ${orderStatus}${invoiceNumber ? ` | Invoice: ${invoiceNumber}` : ''}`,
+      notes ? `Customer Notes: ${notes}` : '',
+    ]
+      .filter(Boolean)
+      .join(' | ');
 
     broadcast('room:kds:kitchen', 'order:new', order);
     broadcast('room:admin:overview', 'order:new', order);
 
-    // Persist in-app notification for admin
     await this.createNotification({
-      recipientType: 'admin',
-      title: `New Order #${order.orderNumber}`,
-      message: `Order #${order.orderNumber} received for ₹${order.grandTotal}. Fulfillment: ${order.fulfillmentType}.`,
+      recipientType: 'operations',
+      category: 'order',
+      title: `New Order #${orderNumber || 'NEW'} (${fulfillmentType.toUpperCase()}) — ₹${grandTotal}`,
+      message,
       channel: 'in_app',
-      metadata: { orderId: order.id || order._id, orderNumber: order.orderNumber },
+      metadata: {
+        notificationType: 'order',
+        source: 'customer',
+        orderId,
+        orderNumber,
+        invoiceNumber,
+        customerName,
+        customerPhone,
+        customerEmail: customerEmail || undefined,
+        fulfillmentType,
+        deliveryAddress,
+        paymentMethod,
+        paymentStatus,
+        orderStatus,
+        items,
+        subtotal,
+        subtotalInPaise: order?.subtotalInPaise,
+        discountAmount,
+        discountInPaise: order?.discountInPaise,
+        taxAmount,
+        taxInPaise: order?.taxInPaise,
+        deliveryCharge,
+        deliveryInPaise: order?.deliveryInPaise,
+        grandTotal,
+        grandTotalInPaise: order?.grandTotalInPaise,
+        notes,
+        statusHistory: order?.statusHistory || [],
+        createdAt: order?.createdAt || new Date().toISOString(),
+      },
     });
   },
 
   /**
-   * Dispatches alerts when a table reservation is booked
+   * Dispatches complete Contact Us inquiry details to Admin & Staff notification feeds
+   */
+  async notifyContactInquiryCreated(inquiry: any) {
+    const inquiryId = inquiry?.id || (inquiry?._id ? String(inquiry._id) : '');
+    const customerName = String(inquiry?.name || inquiry?.customerName || 'Guest Customer').trim();
+    const email = String(inquiry?.email || '').trim();
+    const phone = String(inquiry?.phone || '').trim();
+    const subject = String(inquiry?.subject || 'general').trim();
+    const inquiryMessage = String(inquiry?.message || '').trim();
+    const status = String(inquiry?.status || 'new').trim();
+    const createdAt = inquiry?.createdAt || new Date().toISOString();
+
+    const message = [
+      `Customer: ${customerName}${phone ? ` (${phone})` : ''}${email ? ` | Email: ${email}` : ''}`,
+      `Inquiry Type: Contact (${subject})`,
+      `Message: ${inquiryMessage}`,
+      `Status: ${status}`,
+    ]
+      .filter(Boolean)
+      .join(' | ');
+
+    broadcast(['room:admin:overview', 'room:staff:notifications'], 'contact:new', inquiry);
+
+    await this.createNotification({
+      recipientType: 'operations',
+      category: 'contact_inquiry',
+      title: `Customer Inquiry: ${subject} — ${customerName}`,
+      message,
+      channel: 'in_app',
+      metadata: {
+        notificationType: 'contact_inquiry',
+        source: 'customer',
+        inquiryId,
+        customerName,
+        name: customerName,
+        phone,
+        email,
+        subject,
+        message: inquiryMessage,
+        status,
+        createdAt,
+      },
+    });
+  },
+
+  /**
+   * Dispatches complete Party / Banquet inquiry details to Admin & Staff notification feeds
+   */
+  async notifyPartyInquiryCreated(inquiry: any) {
+    const inquiryId = inquiry?.id || (inquiry?._id ? String(inquiry._id) : '');
+    const customerName = String(inquiry?.customerName || 'Guest Customer').trim();
+    const phone = String(inquiry?.phone || '').trim();
+    const email = inquiry?.email ? String(inquiry.email).trim() : '';
+    const eventType = String(inquiry?.eventType || 'other').trim();
+    const preferredDate = String(inquiry?.preferredDate || '').trim();
+    const guestCount = Number(inquiry?.guestCount ?? 10);
+    const budgetRange = inquiry?.budgetRange ? String(inquiry.budgetRange).trim() : '';
+    const specialRequirements = inquiry?.specialRequirements ? String(inquiry.specialRequirements).trim() : '';
+    const status = String(inquiry?.status || 'new').trim();
+    const createdAt = inquiry?.createdAt || new Date().toISOString();
+
+    const message = [
+      `Customer: ${customerName}${phone ? ` (${phone})` : ''}${email ? ` | Email: ${email}` : ''}`,
+      `Event: ${eventType.toUpperCase()} | Date: ${preferredDate} | Guests: ${guestCount}`,
+      budgetRange ? `Budget: ${budgetRange}` : '',
+      specialRequirements ? `Requirements: ${specialRequirements}` : '',
+      `Status: ${status}`,
+    ]
+      .filter(Boolean)
+      .join(' | ');
+
+    broadcast(['room:admin:overview', 'room:admin:bookings', 'room:staff:notifications'], 'party:new', inquiry);
+
+    await this.createNotification({
+      recipientType: 'operations',
+      category: 'party_inquiry',
+      title: `Party Inquiry (${eventType.toUpperCase()}) — ${customerName} (${guestCount} guests)`,
+      message,
+      channel: 'in_app',
+      metadata: {
+        notificationType: 'party_inquiry',
+        source: 'customer',
+        inquiryId,
+        customerName,
+        phone,
+        email: email || undefined,
+        eventType,
+        preferredDate,
+        guestCount,
+        budgetRange: budgetRange || undefined,
+        specialRequirements: specialRequirements || undefined,
+        status,
+        createdAt,
+      },
+    });
+  },
+
+  /**
+   * Dispatches complete Table Reservation inquiry details to Admin & Staff notification feeds
    */
   async notifyBookingCreated(booking: any) {
-    try {
-      await emailService.sendBookingConfirmation(booking);
-    } catch {}
+    const bookingId = booking?.id || (booking?._id ? String(booking._id) : '');
+    const bookingRef = String(booking?.bookingRef || '').trim();
+    const customerName = String(booking?.customerName || 'Guest Customer').trim();
+    const phone = String(booking?.phone || '').trim();
+    const email = booking?.email ? String(booking.email).trim() : '';
+    const date = String(booking?.date || '').trim();
+    const time = String(booking?.time || '').trim();
+    const guests = String(booking?.guests || '2 Guests').trim();
+    const occasion = String(booking?.occasion || 'Dining').trim();
+    const specialRequests = String(booking?.specialRequests || '').trim();
+    const status = String(booking?.status || 'new').trim();
+    const createdAt = booking?.createdAt || new Date().toISOString();
+
+    const message = [
+      `Customer: ${customerName}${phone ? ` (${phone})` : ''}${email ? ` | Email: ${email}` : ''}`,
+      `Ref: #${bookingRef || 'NEW'} | Date: ${date} at ${time} | Guests: ${guests} | Occasion: ${occasion}`,
+      specialRequests ? `Special Requests: ${specialRequests}` : '',
+      `Status: ${status}`,
+    ]
+      .filter(Boolean)
+      .join(' | ');
 
     broadcast('room:admin:bookings', 'booking:new', booking);
 
-    // Persist in-app notification for front desk
     await this.createNotification({
-      recipientType: 'staff',
-      title: `Table Booking #${booking.bookingRef || 'NEW'}`,
-      message: `Table reserved for ${booking.customerName} on ${booking.date} at ${booking.time} (${booking.guests} guests).`,
+      recipientType: 'operations',
+      category: 'booking_inquiry',
+      title: `Table Booking #${bookingRef || 'NEW'} — ${customerName} (${guests})`,
+      message,
       channel: 'in_app',
-      metadata: { bookingId: booking.id || booking._id, bookingRef: booking.bookingRef },
+      metadata: {
+        notificationType: 'booking_inquiry',
+        source: 'customer',
+        bookingId,
+        bookingRef,
+        customerName,
+        phone,
+        email: email || undefined,
+        date,
+        time,
+        guests,
+        occasion,
+        specialRequests: specialRequests || undefined,
+        status,
+        confirmationMethod: booking?.confirmationMethod || 'on-screen',
+        createdAt,
+      },
     });
   },
 
   /**
-   * Store and broadcast a new in-app notification
+   * Store and broadcast a notification (strictly restricted to customer order and inquiry categories)
    */
   async createNotification(dto: CreateNotificationDTO): Promise<INotificationItem> {
+    if (dto.recipientType === 'customer') {
+      throw new AppError('Notifications are strictly restricted to customer orders and inquiries for Admin/Staff.', 400);
+    }
+
+    const category = resolveAllowedCategory(dto.category, dto.metadata);
+    if (!category) {
+      throw new AppError(
+        'Invalid notification type. Only customer orders (order) and customer inquiries (contact_inquiry, party_inquiry, booking_inquiry) are permitted.',
+        400
+      );
+    }
+
+    const recipientType: NotificationRecipientType =
+      dto.recipientType === 'admin' || dto.recipientType === 'staff' ? dto.recipientType : 'operations';
+
     const item: INotificationItem = {
-      recipientType: dto.recipientType || 'admin',
+      recipientType,
       recipientId: dto.recipientId,
-      title: dto.title.trim(),
-      message: dto.message.trim(),
+      category,
+      title: String(dto.title || '').trim(),
+      message: String(dto.message || '').trim(),
       channel: dto.channel || 'in_app',
       isRead: false,
-      metadata: dto.metadata || {},
+      metadata: {
+        ...(dto.metadata || {}),
+        notificationType: category,
+      },
     };
+
+    if (!item.title || !item.message) {
+      throw new AppError('Notification title and message are required.', 400);
+    }
 
     let created: any = null;
     if (mongoose.connection.readyState === 1) {
       try {
         const doc = await Notification.create(item);
-        created = doc.toJSON();
-      } catch {}
+        created = formatNotification(doc.toJSON());
+      } catch (err: any) {
+        console.warn(`[NotificationsService] Mongo create error: ${err?.message}`);
+      }
     }
 
     if (!created) {
       const id = 'notif_' + Date.now() + '_' + Math.floor(Math.random() * 1000);
-      created = { ...item, id, createdAt: new Date(), updatedAt: new Date() };
+      created = formatNotification({ ...item, id, createdAt: new Date(), updatedAt: new Date() });
       inMemoryNotifications.unshift(created);
     }
 
-    // Live broadcast via WebSockets to appropriate room
-    const room = dto.recipientType === 'customer' ? `user:${dto.recipientId}` : 'room:admin:overview';
-    broadcast(room, 'notification:new', created);
+    // Broadcast live notification event strictly to permitted operational rooms
+    if (recipientType === 'admin') {
+      broadcast('room:admin:overview', 'notification:new', created);
+    } else if (recipientType === 'staff') {
+      broadcast(['room:admin:orders', 'room:staff:notifications'], 'notification:new', created);
+    } else {
+      broadcast(
+        ['room:admin:overview', 'room:admin:orders', 'room:staff:notifications'],
+        'notification:new',
+        created
+      );
+    }
 
     return created;
   },
 
   /**
-   * Query notifications with filtering & pagination
+   * Query notifications (strictly filtered to customer order and inquiry categories)
    */
   async getNotifications(query: NotificationQuery = {}) {
-    const { recipientId, recipientType, isRead, limit = 50, skip = 0 } = query;
+    const { recipientId, recipientType, recipientTypes, isRead, category } = query;
+    const limitNum = Math.min(100, Math.max(1, Number(query.limit) || 50));
+    const skipNum = Math.max(0, Number(query.skip) || 0);
+    const targetCategories = resolveTargetCategories(category);
+    const allowedRecipients =
+      Array.isArray(recipientTypes) && recipientTypes.length > 0
+        ? recipientTypes
+        : recipientType
+        ? [recipientType]
+        : DEFAULT_OPS_RECIPIENTS;
 
     if (mongoose.connection.readyState === 1) {
       try {
-        const filter: any = {};
-        if (recipientId) filter.recipientId = recipientId;
-        if (recipientType) filter.recipientType = recipientType;
-        if (isRead !== undefined) filter.isRead = String(isRead) === 'true';
+        const baseMatch: any = {
+          recipientType: { $in: allowedRecipients },
+        };
+        if (recipientId) baseMatch.recipientId = recipientId;
+        if (isRead !== undefined) baseMatch.isRead = String(isRead) === 'true';
 
-        const [notifications, total, unreadCount] = await Promise.all([
-          Notification.find(filter)
-            .sort({ createdAt: -1 })
-            .skip(Number(skip))
-            .limit(Number(limit))
-            .lean(),
-          Notification.countDocuments(filter),
-          Notification.countDocuments({ ...filter, isRead: false }),
+        const filter = {
+          $and: [baseMatch, buildCategoryMongoMatch(targetCategories)],
+        };
+
+        const [facet] = await Notification.aggregate([
+          { $match: filter },
+          {
+            $facet: {
+              notifications: [
+                { $sort: { createdAt: -1 } },
+                { $skip: skipNum },
+                { $limit: limitNum },
+              ],
+              meta: [
+                {
+                  $group: {
+                    _id: null,
+                    total: { $sum: 1 },
+                    unreadCount: { $sum: { $cond: ['$isRead', 0, 1] } },
+                  },
+                },
+              ],
+            },
+          },
         ]);
 
+        const notifications = facet?.notifications || [];
+        const total = facet?.meta?.[0]?.total || 0;
+        const unreadCount = facet?.meta?.[0]?.unreadCount || 0;
+
         return {
-          notifications: notifications.map((n: any) => ({ ...n, id: n._id ? n._id.toString() : n.id })),
+          notifications: notifications.map(formatNotification),
           total,
           unreadCount,
         };
@@ -129,8 +442,10 @@ export const notificationsService = {
 
     // In-memory fallback
     const filtered = inMemoryNotifications.filter((n) => {
+      if (!allowedRecipients.includes(n.recipientType)) return false;
+      const itemCategory = resolveAllowedCategory(n.category, n.metadata);
+      if (!itemCategory || !targetCategories.includes(itemCategory)) return false;
       if (recipientId && n.recipientId !== recipientId) return false;
-      if (recipientType && n.recipientType !== recipientType) return false;
       if (isRead !== undefined && n.isRead !== (String(isRead) === 'true')) return false;
       return true;
     });
@@ -138,59 +453,87 @@ export const notificationsService = {
     const unreadCount = filtered.filter((n) => !n.isRead).length;
 
     return {
-      notifications: filtered.slice(skip, skip + limit),
+      notifications: filtered.slice(skipNum, skipNum + limitNum).map(formatNotification),
       total: filtered.length,
       unreadCount,
     };
   },
 
   /**
-   * Mark a single notification as read
+   * Mark a single order/inquiry notification as read (enforces role recipient scope)
    */
-  async markAsRead(id: string): Promise<INotificationItem> {
+  async markAsRead(
+    id: string,
+    allowedRecipientTypes: NotificationRecipientType[] = DEFAULT_OPS_RECIPIENTS
+  ): Promise<INotificationItem> {
     if (!id) throw new AppError('Notification ID is required', 400);
 
     let updated: any = null;
     if (mongoose.connection.readyState === 1 && mongoose.Types.ObjectId.isValid(id)) {
       try {
-        updated = await Notification.findByIdAndUpdate(
-          id,
+        const filter = {
+          $and: [
+            { _id: id, recipientType: { $in: allowedRecipientTypes } },
+            buildCategoryMongoMatch([...ALLOWED_NOTIFICATION_CATEGORIES]),
+          ],
+        };
+        updated = await Notification.findOneAndUpdate(
+          filter,
           { $set: { isRead: true, readAt: new Date() } },
           { new: true }
         ).lean();
         if (updated) {
-          updated.id = updated._id ? updated._id.toString() : updated.id;
+          return formatNotification(updated);
         }
       } catch {}
     }
 
-    if (!updated) {
-      const found = inMemoryNotifications.find((n) => n.id === id);
-      if (!found) throw new AppError('Notification not found', 404);
-      found.isRead = true;
-      found.readAt = new Date();
-      updated = found;
+    if (mongoose.connection.readyState === 1) {
+      throw new AppError('Notification not found or access denied', 404);
     }
 
-    return updated;
+    const found = inMemoryNotifications.find((n) => n.id === id);
+    const cat = found ? resolveAllowedCategory(found.category, found.metadata) : null;
+    if (!found || !cat || !allowedRecipientTypes.includes(found.recipientType)) {
+      throw new AppError('Notification not found or access denied', 404);
+    }
+    found.isRead = true;
+    found.readAt = new Date();
+    return formatNotification(found);
   },
 
   /**
-   * Mark all unread notifications as read for a recipient
+   * Mark all unread order/inquiry notifications as read within caller recipient scope
    */
-  async markAllAsRead(recipientId?: string, recipientType = 'admin'): Promise<{ modifiedCount: number }> {
+  async markAllAsRead(
+    recipientId?: string,
+    allowedRecipientTypes: NotificationRecipientType[] = DEFAULT_OPS_RECIPIENTS
+  ): Promise<{ modifiedCount: number }> {
     let modifiedCount = 0;
 
     if (mongoose.connection.readyState === 1) {
       try {
-        const filter: any = { isRead: false, recipientType };
-        if (recipientId) filter.recipientId = recipientId;
+        const baseMatch: any = {
+          isRead: false,
+          recipientType: { $in: allowedRecipientTypes },
+        };
+        if (recipientId) baseMatch.recipientId = recipientId;
+
+        const filter = {
+          $and: [baseMatch, buildCategoryMongoMatch([...ALLOWED_NOTIFICATION_CATEGORIES])],
+        };
         const res = await Notification.updateMany(filter, { $set: { isRead: true, readAt: new Date() } });
         modifiedCount = res.modifiedCount;
       } catch {}
     } else {
       for (const n of inMemoryNotifications) {
-        if (!n.isRead && n.recipientType === recipientType && (!recipientId || n.recipientId === recipientId)) {
+        const cat = resolveAllowedCategory(n.category, n.metadata);
+        if (
+          !n.isRead &&
+          cat &&
+          allowedRecipientTypes.includes(n.recipientType) &&
+          (!recipientId || n.recipientId === recipientId)
+        ) {
           n.isRead = true;
           n.readAt = new Date();
           modifiedCount++;
@@ -205,6 +548,7 @@ export const notificationsService = {
     return {
       module: 'notifications',
       status: 'operational',
+      allowedCategories: [...ALLOWED_NOTIFICATION_CATEGORIES],
       timestamp: new Date().toISOString(),
     };
   },

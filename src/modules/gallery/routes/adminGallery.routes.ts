@@ -9,12 +9,18 @@ export const adminGalleryRouter = Router();
 
 // Protect all admin gallery routes
 adminGalleryRouter.use(protect);
-adminGalleryRouter.use(restrictTo('SUPERADMIN', 'MANAGER', 'superadmin', 'manager'));
+adminGalleryRouter.use(restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'));
+
+const officialPhotoUpload = upload.fields([
+  { name: 'photo', maxCount: 1 },
+  { name: 'image', maxCount: 1 },
+  { name: 'file', maxCount: 1 },
+]);
 
 // ==========================================
 // 1. OFFICIAL GALLERY MANAGEMENT
 // ==========================================
-adminGalleryRouter.post('/photos', upload.any(), galleryController.uploadOfficialPhoto);
+adminGalleryRouter.post('/photos', officialPhotoUpload, galleryController.uploadOfficialPhoto);
 adminGalleryRouter.get('/photos', galleryController.getAdminPhotos);
 adminGalleryRouter.get('/photos/:id', galleryController.getAdminPhotoById);
 adminGalleryRouter.put('/photos/:id', galleryController.updatePhoto);
@@ -41,7 +47,7 @@ adminGalleryRouter.delete('/customer-uploads/:id', mediaModerationController.del
 // 4. BACKWARD COMPATIBILITY ALIASES
 // ==========================================
 adminGalleryRouter.get('/all', galleryController.getAdminPhotos);
-adminGalleryRouter.post('/', upload.any(), galleryController.uploadOfficialPhoto);
+adminGalleryRouter.post('/', officialPhotoUpload, galleryController.uploadOfficialPhoto);
 adminGalleryRouter.put('/:id', galleryController.updatePhoto);
 adminGalleryRouter.delete('/:id', galleryController.deletePhoto);
 

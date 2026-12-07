@@ -11,32 +11,32 @@ router.get('/rules', controller.getPublicPricingRules);
 router.get('/tax-estimate', controller.getTaxEstimate);
 router.get('/status', controller.getStatus);
 
-// 2. Staff / Admin Protected Endpoints
+// 2. Admin Protected Endpoints
 router.get(
   '/admin/rules',
   protect,
-  restrictTo('SUPERADMIN', 'MANAGER', 'STAFF'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'),
   controller.getAdminPricingRules
 );
 
 router.post(
   '/rules',
   protect,
-  restrictTo('SUPERADMIN', 'MANAGER'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'),
   controller.createPricingRule
 );
 
 router.patch(
   '/rules/:id',
   protect,
-  restrictTo('SUPERADMIN', 'MANAGER'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'),
   controller.updatePricingRule
 );
 
 router.delete(
   '/rules/:id',
   protect,
-  restrictTo('SUPERADMIN'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'),
   controller.deletePricingRule
 );
 

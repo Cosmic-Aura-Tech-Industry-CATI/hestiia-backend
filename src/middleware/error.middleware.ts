@@ -18,27 +18,35 @@ export function errorHandler(err: any, req: Request, res: Response, _next: NextF
 
   let message = err.message || 'An unexpected internal server error occurred.';
 
-  // 2. Mongoose CastError (Invalid ID / malformed resource identifier)
-  if (err.name === 'CastError') {
+  // 2. Multer File Upload Errors (size, field count, unexpected file)
+  if (err.name === 'MulterError') {
     statusCode = 400;
-    message = `Invalid resource identifier for ${err.path || 'id'}: '${err.value}'.`;
+    message = err.code === 'LIMIT_FILE_SIZE'
+      ? 'Uploaded file exceeds maximum allowed size.'
+      : 'Invalid file upload request.';
   }
 
-  // 3. Mongoose Duplicate Key Error (11000)
+  // 3. Mongoose CastError (Invalid ID / malformed resource identifier)
+  if (err.name === 'CastError') {
+    statusCode = 400;
+    message = 'Invalid resource identifier format.';
+  }
+
+  // 4. Mongoose Duplicate Key Error (11000)
   if (err.code === 11000) {
     statusCode = 409;
-    const field = Object.keys(err.keyValue || {})[0] || 'field';
+    const field = Object.keys(err.keyValue || {})[0] || 'Record';
     message = `${field} already exists. Please use a unique value.`;
   }
 
-  // 4. Mongoose ValidationError
+  // 5. Mongoose ValidationError
   if (err.name === 'ValidationError') {
     statusCode = 400;
     const errors = Object.values(err.errors || {}).map((e: any) => e.message);
     message = `Validation failed: ${errors.join(', ')}`;
   }
 
-  // 5. JWT Errors
+  // 6. JWT Errors
   if (err.name === 'JsonWebTokenError') {
     statusCode = 401;
     message = 'Invalid authentication token. Please log in again.';
@@ -48,13 +56,13 @@ export function errorHandler(err: any, req: Request, res: Response, _next: NextF
     message = 'Authentication session has expired. Please log in again.';
   }
 
-  // 6. JSON Syntax Error in request body
+  // 7. JSON Syntax Error in request body
   if (err instanceof SyntaxError && 'body' in err) {
     statusCode = 400;
     message = 'Malformed JSON payload in request body.';
   }
 
-  // 7. Fallback sanity check: Never allow 200 or out-of-range status codes in error response
+  // 8. Fallback sanity check: Never allow 200 or out-of-range status codes in error response
   if (statusCode < 400 || statusCode > 599) {
     statusCode = 500;
   }
@@ -64,12 +72,13 @@ export function errorHandler(err: any, req: Request, res: Response, _next: NextF
     logger.error(err.stack);
   }
 
+  const clientMessage = statusCode === 500 ? 'An unexpected internal server error occurred.' : message;
+
   return res.status(statusCode).json({
     success: false,
     statusCode,
-    message,
-    ...(err.details ? { details: err.details } : {}),
-    ...(ENV.NODE_ENV === 'development' && statusCode === 500 && err.stack ? { stack: err.stack } : {}),
+    message: clientMessage,
+    ...(statusCode < 500 && err.details ? { details: err.details } : {}),
   });
 }
 

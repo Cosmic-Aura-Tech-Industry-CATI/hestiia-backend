@@ -118,21 +118,27 @@ export const customersService = {
     // Retrieve order history matching customer phone (utilizing compound index { customerPhone: 1, createdAt: -1 })
     const cleanPhone = (customer.phone || '').replace(/\D/g, '');
     let orders: any[] = [];
+    let queriedMongo = false;
     if (mongoose.connection.readyState === 1) {
       try {
         orders = await Order.find({
           $or: [{ customerPhone: cleanPhone }, { customerPhone: customer.phone }],
         })
+          .select('-guestId -idempotencyKey -__v')
           .sort({ createdAt: -1 })
           .limit(20)
           .lean();
+        queriedMongo = true;
       } catch {}
     }
 
-    if (orders.length === 0) {
-      orders = (db.getState().orders || []).filter(
-        (o) => (o.customerPhone || '').replace(/\D/g, '') === cleanPhone
-      );
+    if (!queriedMongo) {
+      orders = (db.getState().orders || [])
+        .filter((o) => (o.customerPhone || '').replace(/\D/g, '') === cleanPhone)
+        .map((o: any) => {
+          const { guestId: _gid, idempotencyKey: _ik, __v: _v, ...rest } = o;
+          return rest;
+        });
     }
 
     return {

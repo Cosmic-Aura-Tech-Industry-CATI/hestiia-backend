@@ -14,6 +14,20 @@ export class UserRepository implements IUserRepository {
     return await query.exec();
   }
 
+  async findAuthLeanById(id: string): Promise<any | null> {
+    return await User.findById(id)
+      .select('name email username role status tokenVersion')
+      .lean()
+      .exec();
+  }
+
+  async findAuthLeanByEmail(email: string): Promise<any | null> {
+    return await User.findOne({ email: email.toLowerCase().trim() })
+      .select('name email username role status tokenVersion')
+      .lean()
+      .exec();
+  }
+
   async findByUsernameOrEmail(identifier: string, selectPassword = false): Promise<IUserDocument | null> {
     const clean = identifier.toLowerCase().trim();
     const query = User.findOne({

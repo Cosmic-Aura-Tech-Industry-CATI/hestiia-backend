@@ -15,7 +15,7 @@ export const getPublicPricingRules = catchAsync(async (_req: Request, res: Respo
 
 export const getTaxEstimate = catchAsync(async (req: Request, res: Response) => {
   const amount = Number(req.query.amount) || 0;
-  const estimate = pricingService.getTaxEstimate(amount);
+  const estimate = await pricingService.getTaxEstimate(amount);
   sendSuccess(res, estimate);
 });
 

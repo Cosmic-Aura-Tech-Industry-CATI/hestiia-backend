@@ -1,9 +1,13 @@
 import mongoose from 'mongoose';
+import crypto from 'crypto';
 import { DeliveryAssignment, type IDeliveryAssignmentDocument } from './delivery.model.js';
 import { Order } from '../orders/order.model.js';
+import { authorizeOrderAccess, type OrderAccessContext } from '../orders/orders.service.js';
 import { Setting } from '../settings/setting.model.js';
 import { db } from '../../shared/config/store.js';
+import { cache } from '../../config/redis.js';
 import { broadcast } from '../../sockets/socketServer.js';
+import { eventBus, DOMAIN_EVENTS } from '../../events/eventBus.js';
 import { BadRequestError, NotFoundError } from '../../shared/errors/index.js';
 import type {
   IDeliveryZone,
@@ -55,7 +59,8 @@ export const deliveryService = {
       throw new BadRequestError('Pincode is required to check delivery serviceability');
     }
 
-    const matchedZone = deliveryZones.find(
+    const zones = await this.getDeliveryZones();
+    const matchedZone = zones.find(
       (z) => z.isActive && z.pincodes.includes(cleanPincode)
     );
 
@@ -71,12 +76,18 @@ export const deliveryService = {
       };
     }
 
-    // Default restaurant settings check
+    // Default restaurant settings check (cached for 60s)
     let defaultFee = 40;
     let minOrder = 299;
     try {
       if (mongoose.connection.readyState === 1) {
-        const settings = await Setting.findOne().lean();
+        let settings = await cache.get('restaurant_settings_doc');
+        if (!settings) {
+          settings = await Setting.findOne().lean();
+          if (settings) {
+            await cache.set('restaurant_settings_doc', settings, 60);
+          }
+        }
         if (settings) {
           defaultFee = settings.deliveryFee ?? defaultFee;
           minOrder = settings.minOrderValue ?? minOrder;
@@ -132,8 +143,8 @@ export const deliveryService = {
       throw new NotFoundError(`Order #${cleanOrderNumber} not found`);
     }
 
-    // Generate 4-digit customer delivery confirmation OTP
-    const deliveryOtp = Math.floor(1000 + Math.random() * 9000).toString();
+    // Generate cryptographically random 4-digit customer delivery confirmation OTP
+    const deliveryOtp = crypto.randomInt(1000, 10000).toString();
     const estMinutes = Number(riderData.estimatedMinutes) || 35;
     const estimatedArrival = new Date(Date.now() + estMinutes * 60000);
 
@@ -161,20 +172,59 @@ export const deliveryService = {
           { new: true, upsert: true }
         ).lean();
 
-        // Advance Order Status to ready_for_pickup or out_for_delivery
-        await Order.findOneAndUpdate(
-          { orderNumber: cleanOrderNumber },
-          {
-            $set: {
-              orderStatus: 'ready_for_pickup',
-              deliveryPersonnel: {
-                name: assignmentPayload.riderName,
-                phone: assignmentPayload.riderPhone,
-                vehicleNumber: assignmentPayload.vehicleNumber,
-              },
-            },
-          }
+        // Advance Order Status to ready_for_pickup, append statusHistory, and notify subscribers
+        const actorName = assignmentPayload.assignedBy || 'Staff';
+        const now = new Date();
+        const shouldAdvanceOrder = !['ready_for_pickup', 'out_for_delivery', 'completed', 'cancelled'].includes(
+          String(orderDoc.orderStatus || '')
         );
+        const orderUpdateOp: Record<string, any> = {
+          $set: {
+            deliveryPersonnel: {
+              name: assignmentPayload.riderName,
+              phone: assignmentPayload.riderPhone,
+              vehicleNumber: assignmentPayload.vehicleNumber,
+            },
+            ...(shouldAdvanceOrder ? { orderStatus: 'ready_for_pickup' } : {}),
+          },
+        };
+        if (shouldAdvanceOrder) {
+          orderUpdateOp.$push = {
+            statusHistory: {
+              status: 'ready_for_pickup',
+              timestamp: now,
+              actor: actorName,
+              note: `Delivery partner ${assignmentPayload.riderName} (${assignmentPayload.riderPhone}) assigned`,
+            },
+          };
+        }
+        const updatedOrder = await Order.findOneAndUpdate(
+          { orderNumber: cleanOrderNumber },
+          orderUpdateOp,
+          { new: true }
+        ).lean();
+
+        if (shouldAdvanceOrder && updatedOrder) {
+          db.updateState((s) => {
+            const target = s.orders.find((o) => o.orderNumber === cleanOrderNumber);
+            if (target) {
+              target.orderStatus = 'ready_for_pickup';
+              target.updatedAt = now.toISOString();
+              target.statusHistory.push({
+                status: 'ready_for_pickup',
+                timestamp: now,
+                actor: actorName,
+                note: `Delivery partner ${assignmentPayload.riderName} (${assignmentPayload.riderPhone}) assigned`,
+              } as any);
+            }
+          });
+          eventBus.emitEvent(DOMAIN_EVENTS.ORDER_STATUS_CHANGED, {
+            order: updatedOrder,
+            previousStatus: orderDoc.orderStatus,
+            newStatus: 'ready_for_pickup',
+            actor: actorName,
+          });
+        }
       } catch (err: any) {
         console.warn(`[DeliveryService] Mongo assignment failed: ${err?.message}`);
       }
@@ -200,11 +250,16 @@ export const deliveryService = {
       if (!savedDoc) savedDoc = newItem;
     }
 
-    // Broadcast live WebSocket tracking update
-    broadcast(`room:order:${cleanOrderNumber}`, 'delivery:assigned', savedDoc);
-    broadcast('room:admin:chat', 'delivery:assigned', savedDoc);
+    // Broadcast live WebSocket tracking update and return HTTP payload without internal OTP
+    const { otp: _omitOtp, __v: _omitV, _id, ...safeBroadcastDoc } = savedDoc || {};
+    const formattedSaved = {
+      ...safeBroadcastDoc,
+      id: _id ? String(_id) : safeBroadcastDoc?.id,
+    };
+    broadcast(`room:order:${cleanOrderNumber}`, 'delivery:assigned', formattedSaved);
+    broadcast('room:admin:chat', 'delivery:assigned', formattedSaved);
 
-    return savedDoc;
+    return formattedSaved;
   },
 
   /**
@@ -259,17 +314,55 @@ export const deliveryService = {
           { new: true }
         ).lean();
 
-        // Synchronize Order status
-        if (status === 'on_the_way') {
-          await Order.findOneAndUpdate(
-            { orderNumber: cleanOrderNumber },
-            { $set: { orderStatus: 'out_for_delivery' } }
-          );
-        } else if (status === 'delivered') {
-          await Order.findOneAndUpdate(
-            { orderNumber: cleanOrderNumber },
-            { $set: { orderStatus: 'completed' } }
-          );
+        // Synchronize Order status, statusHistory, and domain events
+        if (status === 'on_the_way' || status === 'delivered') {
+          const mappedOrderStatus = status === 'on_the_way' ? 'out_for_delivery' : 'completed';
+          const prevOrder = await Order.findOne({ orderNumber: cleanOrderNumber })
+            .select('orderStatus')
+            .lean();
+          if (
+            prevOrder &&
+            prevOrder.orderStatus !== mappedOrderStatus &&
+            prevOrder.orderStatus !== 'cancelled' &&
+            prevOrder.orderStatus !== 'completed'
+          ) {
+            const now = new Date();
+            const historyEntry = {
+              status: mappedOrderStatus,
+              timestamp: now,
+              actor: 'Delivery Tracking',
+              note: notes
+                ? String(notes).trim()
+                : mappedOrderStatus === 'out_for_delivery'
+                ? 'Delivery partner picked up order and is on the way'
+                : 'Order delivered to customer',
+            };
+            const updatedOrder = await Order.findOneAndUpdate(
+              { orderNumber: cleanOrderNumber },
+              {
+                $set: { orderStatus: mappedOrderStatus },
+                $push: { statusHistory: historyEntry },
+              },
+              { new: true }
+            ).lean();
+
+            if (updatedOrder) {
+              db.updateState((s) => {
+                const target = s.orders.find((o) => o.orderNumber === cleanOrderNumber);
+                if (target) {
+                  target.orderStatus = mappedOrderStatus as any;
+                  target.updatedAt = now.toISOString();
+                  target.statusHistory.push(historyEntry as any);
+                }
+              });
+              eventBus.emitEvent(DOMAIN_EVENTS.ORDER_STATUS_CHANGED, {
+                order: updatedOrder,
+                previousStatus: prevOrder.orderStatus,
+                newStatus: mappedOrderStatus,
+                actor: 'Delivery Tracking',
+              });
+            }
+          }
         }
       } catch (err: any) {
         console.warn(`[DeliveryService] Mongo status update failed: ${err?.message}`);
@@ -291,11 +384,16 @@ export const deliveryService = {
       throw new NotFoundError(`Delivery assignment for Order #${cleanOrderNumber} not found`);
     }
 
-    // Broadcast live WebSocket event
-    broadcast(`room:order:${cleanOrderNumber}`, 'delivery:status', updatedDoc);
-    broadcast('room:admin:chat', 'delivery:status', updatedDoc);
+    // Broadcast live WebSocket event and return HTTP payload without delivery OTP
+    const { otp: _omitOtp, __v: _omitV, _id, ...safeStatusDoc } = updatedDoc || {};
+    const formattedUpdated = {
+      ...safeStatusDoc,
+      id: _id ? String(_id) : safeStatusDoc?.id,
+    };
+    broadcast(`room:order:${cleanOrderNumber}`, 'delivery:status', formattedUpdated);
+    broadcast('room:admin:chat', 'delivery:status', formattedUpdated);
 
-    return updatedDoc;
+    return formattedUpdated;
   },
 
   /**
@@ -308,7 +406,15 @@ export const deliveryService = {
     if (!cleanOrderNumber) throw new BadRequestError('Order number is required');
     if (!cleanOtp) throw new BadRequestError('Delivery OTP is required');
 
-    const deliveryDoc = await this.getDeliveryByOrder(cleanOrderNumber);
+    let deliveryDoc: any = null;
+    if (mongoose.connection.readyState === 1) {
+      deliveryDoc = await DeliveryAssignment.findOne({ orderNumber: cleanOrderNumber })
+        .select('+otp')
+        .lean();
+    }
+    if (!deliveryDoc) {
+      deliveryDoc = fallbackDeliveriesStore.find((d) => d.orderNumber === cleanOrderNumber);
+    }
     if (!deliveryDoc) {
       throw new NotFoundError(`Delivery record for Order #${cleanOrderNumber} not found`);
     }
@@ -323,16 +429,50 @@ export const deliveryService = {
   /**
    * Get delivery tracking info for a specific order
    */
-  async getDeliveryByOrder(orderNumber: string): Promise<any> {
+  async getDeliveryByOrder(orderNumber: string, ctx?: OrderAccessContext): Promise<any> {
     const cleanOrderNumber = String(orderNumber || '').trim();
     if (!cleanOrderNumber) {
       throw new BadRequestError('Order number is required');
     }
 
+    let orderDoc: any = null;
+    if (mongoose.connection.readyState === 1) {
+      orderDoc = await Order.findOne({ orderNumber: cleanOrderNumber }).lean();
+    }
+    if (!orderDoc) {
+      orderDoc = db.getState().orders.find((o) => o.orderNumber === cleanOrderNumber) || null;
+    }
+
+    if (ctx && orderDoc) {
+      authorizeOrderAccess(orderDoc, ctx);
+    } else if (ctx && !['ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF'].includes(String(ctx.user?.role || '').toUpperCase())) {
+      if (!ctx.trackingToken && !ctx.phone && !ctx.guestId) {
+        throw new BadRequestError('Order verification context required to view delivery tracking.');
+      }
+    }
+
+    const isStaffCaller = ['ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF'].includes(
+      String(ctx?.user?.role || '').toUpperCase()
+    );
+    const stripOtp = (record: any) => {
+      if (!record) return record;
+      const { otp: _otp, __v: _v, _id, assignedBy, ...rest } = record;
+      return {
+        ...rest,
+        id: _id ? String(_id) : rest.id,
+        ...(isStaffCaller && assignedBy !== undefined ? { assignedBy } : {}),
+      };
+    };
+
     if (mongoose.connection.readyState === 1) {
       try {
         const item = await DeliveryAssignment.findOne({ orderNumber: cleanOrderNumber }).lean();
-        if (item) return item;
+        if (item) {
+          if (ctx && !orderDoc) {
+            authorizeOrderAccess(item, ctx);
+          }
+          return stripOtp(item);
+        }
       } catch (err: any) {
         console.warn(`[DeliveryService] Mongo findOne error: ${err?.message}`);
       }
@@ -340,27 +480,27 @@ export const deliveryService = {
 
     const memoryItem = fallbackDeliveriesStore.find((d) => d.orderNumber === cleanOrderNumber);
     if (!memoryItem) {
-      // Fallback check order exists and return synthesized tracking info
-      const state = db.getState();
-      const order = state.orders.find((o) => o.orderNumber === cleanOrderNumber);
-      if (order && order.fulfillmentType === 'delivery') {
+      if (orderDoc && orderDoc.fulfillmentType === 'delivery') {
         return {
           orderNumber: cleanOrderNumber,
           trackingStatus:
-            order.orderStatus === 'completed'
+            orderDoc.orderStatus === 'completed'
               ? 'delivered'
-              : order.orderStatus === 'out_for_delivery'
+              : orderDoc.orderStatus === 'out_for_delivery'
               ? 'on_the_way'
               : 'assigned',
-          destinationAddress: order.deliveryAddress,
-          customerName: order.customerName,
-          customerPhone: order.customerPhone,
+          destinationAddress: orderDoc.deliveryAddress,
+          customerName: orderDoc.customerName,
+          customerPhone: orderDoc.customerPhone,
         };
       }
       throw new NotFoundError(`Delivery tracking for Order #${cleanOrderNumber} not found`);
     }
 
-    return memoryItem;
+    if (ctx && !orderDoc) {
+      authorizeOrderAccess(memoryItem, ctx);
+    }
+    return stripOtp(memoryItem);
   },
 
   /**
@@ -381,15 +521,33 @@ export const deliveryService = {
         if (query.status) filter.trackingStatus = query.status;
         if (query.riderPhone) filter.riderPhone = query.riderPhone;
 
-        const [deliveries, total, assignedCount, pickedUpCount, onTheWayCount, deliveredCount] =
-          await Promise.all([
-            DeliveryAssignment.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
-            DeliveryAssignment.countDocuments(filter),
-            DeliveryAssignment.countDocuments({ trackingStatus: 'assigned' }),
-            DeliveryAssignment.countDocuments({ trackingStatus: 'picked_up' }),
-            DeliveryAssignment.countDocuments({ trackingStatus: 'on_the_way' }),
-            DeliveryAssignment.countDocuments({ trackingStatus: 'delivered' }),
-          ]);
+        const [facetResult] = await DeliveryAssignment.aggregate([
+          {
+            $facet: {
+              deliveries: [
+                { $match: filter },
+                { $sort: { createdAt: -1 } },
+                { $skip: skip },
+                { $limit: limit },
+                { $project: { otp: 0, __v: 0 } },
+              ],
+              filteredCount: [{ $match: filter }, { $count: 'count' }],
+              statusCounts: [{ $group: { _id: '$trackingStatus', count: { $sum: 1 } } }],
+            },
+          },
+        ]);
+
+        const deliveries = (facetResult?.deliveries || []).map((d: any) => {
+          const { otp: _otp, __v: _v, _id, ...rest } = d || {};
+          return { ...rest, id: _id ? String(_id) : rest.id };
+        });
+        const total = facetResult?.filteredCount?.[0]?.count ?? 0;
+        const countMap: Record<string, number> = {};
+        let globalTotal = 0;
+        for (const row of facetResult?.statusCounts || []) {
+          countMap[row._id] = row.count;
+          globalTotal += row.count;
+        }
 
         return {
           deliveries,
@@ -400,11 +558,11 @@ export const deliveryService = {
             totalPages: Math.ceil(total / limit) || 1,
           },
           countsByStatus: {
-            total,
-            assigned: assignedCount,
-            picked_up: pickedUpCount,
-            on_the_way: onTheWayCount,
-            delivered: deliveredCount,
+            total: globalTotal,
+            assigned: countMap.assigned || 0,
+            picked_up: countMap.picked_up || 0,
+            on_the_way: countMap.on_the_way || 0,
+            delivered: countMap.delivered || 0,
           },
         };
       } catch (err: any) {
@@ -482,20 +640,49 @@ export const deliveryService = {
   },
 
   /**
-   * Retrieve active delivery zones
+   * Retrieve active delivery zones (MongoDB persisted with default fallback)
    */
   async getDeliveryZones(): Promise<IDeliveryZone[]> {
+    if (mongoose.connection.readyState === 1) {
+      const cached = await cache.get('delivery_zones_list');
+      if (Array.isArray(cached) && cached.length > 0) {
+        deliveryZones = cached;
+        return deliveryZones;
+      }
+      try {
+        const setting = await Setting.findOne().select('deliveryZones').lean();
+        if (setting && Array.isArray((setting as any).deliveryZones) && (setting as any).deliveryZones.length > 0) {
+          deliveryZones = (setting as any).deliveryZones;
+          await cache.set('delivery_zones_list', deliveryZones, 60);
+          return deliveryZones;
+        }
+      } catch {}
+    }
     return deliveryZones;
   },
 
   /**
-   * Update delivery zones configuration
+   * Update delivery zones configuration (persisted to MongoDB Settings)
    */
   async updateDeliveryZones(zones: IDeliveryZone[]): Promise<IDeliveryZone[]> {
     if (!Array.isArray(zones)) {
       throw new BadRequestError('Delivery zones must be an array');
     }
-    deliveryZones = zones;
+    const sanitized: IDeliveryZone[] = zones.map((z, idx) => ({
+      id: String(z.id || `zone_${idx + 1}`).trim(),
+      name: String(z.name || `Zone ${idx + 1}`).trim(),
+      pincodes: Array.isArray(z.pincodes) ? z.pincodes.map((p) => String(p).trim()).filter(Boolean) : [],
+      minOrderValue: Math.max(0, Number(z.minOrderValue) || 0),
+      deliveryFee: Math.max(0, Number(z.deliveryFee) || 0),
+      estimatedMinutes: Math.max(5, Number(z.estimatedMinutes) || 30),
+      isActive: z.isActive !== undefined ? Boolean(z.isActive) : true,
+    }));
+    deliveryZones = sanitized;
+    if (mongoose.connection.readyState === 1) {
+      await Setting.findOneAndUpdate({}, { $set: { deliveryZones: sanitized } }, { upsert: true }).catch(() => {});
+    }
+    await cache.del('delivery_zones_list');
+    await cache.del('restaurant_settings_doc');
     return deliveryZones;
   },
 

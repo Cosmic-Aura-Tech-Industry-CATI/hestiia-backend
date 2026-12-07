@@ -68,7 +68,8 @@ customerSchema.index({ email: 1 }, { sparse: true });
 customerSchema.index({ totalSpent: -1, createdAt: -1 });
 customerSchema.index({ totalOrders: -1, createdAt: -1 });
 customerSchema.index({ totalOrders: 1, totalSpent: -1 });
-customerSchema.index({ lastOrderDate: -1 });
+customerSchema.index({ lastOrderDate: -1, createdAt: -1 });
+customerSchema.index({ name: 1 });
 customerSchema.index({ createdAt: -1 });
 customerSchema.index({ name: 'text', email: 'text', phone: 'text' });
 

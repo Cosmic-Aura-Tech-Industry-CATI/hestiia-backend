@@ -1,5 +1,6 @@
 import { Router } from 'express';
-import { protect, restrictTo } from '../../shared/middlewares/auth.middleware.js';
+import { protect, optionalAuth, restrictTo } from '../../shared/middlewares/auth.middleware.js';
+import { guestIdentityMiddleware } from '../wishlist/middleware/guestIdentity.middleware.js';
 import * as controller from './conversations.controller.js';
 
 const router = Router();
@@ -8,7 +9,7 @@ const router = Router();
 router.get(
   '/unread-count',
   protect,
-  restrictTo('SUPERADMIN', 'MANAGER', 'STAFF'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF'),
   controller.getUnreadCount
 );
 
@@ -16,7 +17,7 @@ router.get(
 router.get(
   '/',
   protect,
-  restrictTo('SUPERADMIN', 'MANAGER', 'STAFF'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF'),
   controller.getAllConversations
 );
 
@@ -24,18 +25,18 @@ router.get(
 router.post(
   '/:orderNumber/reply',
   protect,
-  restrictTo('SUPERADMIN', 'MANAGER', 'STAFF'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF'),
   controller.sendAdminReply
 );
 
-// 4. Mark Messages as Read (Customer or Staff)
-router.patch('/:orderNumber/read', controller.markAsRead);
+// 4. Mark Messages as Read (Verified Customer or Staff)
+router.patch('/:orderNumber/read', optionalAuth, guestIdentityMiddleware, controller.markAsRead);
 
-// 5. Get Messages by Order Number (Customer or Staff)
-router.get('/:orderNumber', controller.getMessagesByOrder);
+// 5. Get Messages by Order Number (Verified Customer or Staff)
+router.get('/:orderNumber', optionalAuth, guestIdentityMiddleware, controller.getMessagesByOrder);
 
-// 6. Post Customer Message to Order Chat
-router.post('/:orderNumber', controller.sendMessage);
+// 6. Post Customer Message to Order Chat (Verified Customer or Staff)
+router.post('/:orderNumber', optionalAuth, guestIdentityMiddleware, controller.sendMessage);
 
 export default router;
 export const conversationsRouter = router;

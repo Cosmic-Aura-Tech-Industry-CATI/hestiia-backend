@@ -4,7 +4,7 @@ import jwt from 'jsonwebtoken';
 import {
   JWT_ACCESS_SECRET,
   JWT_SECRET,
-  JWT_REFRESH_SECRET,
+  JWT_ACCESS_EXPIRES_IN,
   JWT_REFRESH_EXPIRES_IN,
   COOKIE_SECURE,
   COOKIE_SAME_SITE,
@@ -22,7 +22,6 @@ export interface AuthenticatedUser {
   username?: string;
   role: UserRole;
   status: UserStatus;
-  tokenVersion?: number;
 }
 
 export interface AuthenticatedRequest extends Request {
@@ -77,13 +76,13 @@ export const requireAuth = catchAsync(
       }
     }
 
-    // 1. Fetch user from MongoDB Atlas
-    let dbUser = null;
+    // 1. Fetch user from MongoDB Atlas (lean projection for low latency per request)
+    let dbUser: any = null;
     if (mongoose.connection.readyState === 1 && decoded.id) {
       try {
-        dbUser = await userRepository.findById(decoded.id);
+        dbUser = await userRepository.findAuthLeanById(decoded.id);
         if (!dbUser && decoded.email) {
-          dbUser = await userRepository.findByEmail(decoded.email);
+          dbUser = await userRepository.findAuthLeanByEmail(decoded.email);
         }
       } catch {
         dbUser = null;
@@ -92,6 +91,7 @@ export const requireAuth = catchAsync(
 
     // Fallback sync with in-memory store if DB lookup returned null
     let matchedUser: AuthenticatedUser | undefined;
+    let currentTokenVersion = 0;
 
     if (dbUser) {
       matchedUser = {
@@ -101,8 +101,8 @@ export const requireAuth = catchAsync(
         username: dbUser.username,
         role: dbUser.role,
         status: dbUser.status,
-        tokenVersion: dbUser.tokenVersion,
       };
+      currentTokenVersion = dbUser.tokenVersion || 0;
     } else {
       const storeUser = db.getState().users.find(
         (u) =>
@@ -120,8 +120,8 @@ export const requireAuth = catchAsync(
           username: storeUser.username,
           role: mappedRole,
           status: storeUser.active ? 'ACTIVE' : 'INACTIVE',
-          tokenVersion: storeUser.tokenVersion || 0,
         };
+        currentTokenVersion = storeUser.tokenVersion || 0;
       }
     }
 
@@ -134,9 +134,8 @@ export const requireAuth = catchAsync(
       return next(new AppError('Your account has been deactivated. Please contact the Superadmin.', 401));
     }
 
-    // 3. Reject revoked tokens (password change or logout increments tokenVersion)
-    const currentTokenVersion = matchedUser.tokenVersion || 0;
-    if (typeof decoded.tokenVersion === 'number' && decoded.tokenVersion < currentTokenVersion) {
+    // 3. Reject revoked or unversioned legacy tokens (password change or logout increments tokenVersion)
+    if ((decoded.tokenVersion ?? 0) !== currentTokenVersion) {
       return next(new AppError('Session has been revoked or invalidated. Please sign in again.', 401));
     }
 
@@ -144,6 +143,24 @@ export const requireAuth = catchAsync(
     next();
   }
 );
+
+/**
+ * Optional Authentication Middleware
+ * Attaches req.user when a valid Bearer/cookie JWT is present; leaves req.user undefined for guests.
+ */
+export const optionalAuth = (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
+  const token = extractToken(req);
+  if (!token) {
+    return next();
+  }
+  requireAuth(req, res, (err?: any) => {
+    // On invalid/expired optional token, proceed as unauthenticated guest rather than failing public routes
+    if (err) {
+      req.user = undefined;
+    }
+    next();
+  });
+};
 
 /**
  * Role Authorization Middleware
@@ -197,25 +214,41 @@ export const requireRole = (...allowedRoles: Array<UserRole | string>) => {
   };
 };
 
+function parseDurationMs(spec: string, fallbackMs: number): number {
+  const match = String(spec || '').trim().match(/^(\d+)\s*([smhd])$/i);
+  if (!match) return fallbackMs;
+  const val = parseInt(match[1], 10);
+  const unit = match[2].toLowerCase();
+  if (unit === 's') return val * 1000;
+  if (unit === 'm') return val * 60 * 1000;
+  if (unit === 'h') return val * 60 * 60 * 1000;
+  if (unit === 'd') return val * 24 * 60 * 60 * 1000;
+  return fallbackMs;
+}
+
 /**
  * Sets secure HttpOnly cookies for web dashboard clients
  */
 export const setAuthCookies = (res: Response, accessToken: string, refreshToken?: string): void => {
   const isProduction = COOKIE_SECURE;
   const sameSite = COOKIE_SAME_SITE;
+  const accessMaxAge = parseDurationMs(JWT_ACCESS_EXPIRES_IN, 15 * 60 * 1000);
+  const refreshMaxAge = parseDurationMs(JWT_REFRESH_EXPIRES_IN, 7 * 24 * 60 * 60 * 1000);
 
   res.cookie('accessToken', accessToken, {
     httpOnly: true,
     secure: isProduction,
     sameSite,
-    maxAge: 15 * 60 * 1000, // 15 minutes
+    path: '/',
+    maxAge: accessMaxAge,
   });
 
   res.cookie('admin_token', accessToken, {
     httpOnly: true,
     secure: isProduction,
     sameSite,
-    maxAge: 15 * 60 * 1000, // 15 minutes
+    path: '/',
+    maxAge: accessMaxAge,
   });
 
   if (refreshToken) {
@@ -224,7 +257,7 @@ export const setAuthCookies = (res: Response, accessToken: string, refreshToken?
       secure: isProduction,
       sameSite,
       path: '/',
-      maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
+      maxAge: refreshMaxAge,
     });
   }
 };

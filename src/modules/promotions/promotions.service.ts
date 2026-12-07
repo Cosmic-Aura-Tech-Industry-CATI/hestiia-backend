@@ -3,18 +3,36 @@ import { db } from '../../shared/config/db.js';
 import { Promotion, type IPromotionDocument } from './promotion.model.js';
 import { AppError } from '../../shared/utils/appError.js';
 
+function formatPromotionDoc(p: any) {
+  if (!p) return p;
+  const { _id, __v: _v, ...rest } = p;
+  return { ...rest, id: _id ? String(_id) : rest.id };
+}
+
 export const promotionsService = {
   async getPublicPromotions() {
+    const now = new Date();
     if (mongoose.connection.readyState === 1) {
       try {
-        const promotions = await Promotion.find({ isActive: true })
+        const promotions = await Promotion.find({
+          isActive: true,
+          $and: [
+            { $or: [{ startDate: { $exists: false } }, { startDate: null }, { startDate: { $lte: now } }] },
+            { $or: [{ endDate: { $exists: false } }, { endDate: null }, { endDate: { $gte: now } }] },
+          ],
+        })
           .sort({ displayOrder: 1, createdAt: -1 })
           .lean();
-        if (promotions.length > 0) return promotions;
+        return promotions.map(formatPromotionDoc);
       } catch {}
     }
     return [...db.getState().promotions]
-      .filter((p) => p.isActive)
+      .filter((p) => {
+        if (!p.isActive) return false;
+        if ((p as any).startDate && new Date((p as any).startDate) > now) return false;
+        if ((p as any).endDate && new Date((p as any).endDate) < now) return false;
+        return true;
+      })
       .sort((a, b) => a.displayOrder - b.displayOrder);
   },
 
@@ -24,7 +42,7 @@ export const promotionsService = {
         const promotions = await Promotion.find()
           .sort({ displayOrder: 1, createdAt: -1 })
           .lean();
-        if (promotions.length > 0) return promotions;
+        return promotions.map(formatPromotionDoc);
       } catch {}
     }
     return [...db.getState().promotions].sort((a, b) => a.displayOrder - b.displayOrder);

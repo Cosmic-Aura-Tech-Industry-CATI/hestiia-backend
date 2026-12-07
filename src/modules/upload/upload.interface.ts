@@ -31,7 +31,6 @@ export interface UploadStorageStats {
   localFileCount: number;
   localTotalBytes: number;
   localTotalMegabytes: number;
-  uploadsDirectory: string;
   allowedMimeTypes: string[];
   maxFileSizeBytes: number;
   maxFileSizeMB: number;

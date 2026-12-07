@@ -28,7 +28,7 @@ export interface IPricingRuleDocument extends IPricingRule, Document {
 export interface BillQuoteItem {
   dishId?: string;
   name: string;
-  price: number;
+  price?: number;
   quantity: number;
 }
 
@@ -38,6 +38,8 @@ export interface BillQuoteRequest {
   couponCode?: string;
   pincode?: string;
   loyaltyPointsToRedeem?: number;
+  phone?: string;
+  customerPhone?: string;
 }
 
 export interface BillQuoteBreakdown {

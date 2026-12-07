@@ -9,17 +9,17 @@ router.get('/', controller.getPublicProfile);
 router.get('/info', controller.getPublicProfile);
 router.get('/status', controller.getOperationalStatus);
 
-// 2. Protected Endpoints (Staff, Managers, Superadmins)
+// 2. Protected Admin Configuration Endpoints (Admin / Manager only)
 router.get(
   '/admin',
   protect,
-  restrictTo('SUPERADMIN', 'MANAGER', 'STAFF'),
+  restrictTo('SUPERADMIN', 'MANAGER'),
   controller.getAdminDetails
 );
 router.get(
   '/details',
   protect,
-  restrictTo('SUPERADMIN', 'MANAGER', 'STAFF'),
+  restrictTo('SUPERADMIN', 'MANAGER'),
   controller.getAdminDetails
 );
 

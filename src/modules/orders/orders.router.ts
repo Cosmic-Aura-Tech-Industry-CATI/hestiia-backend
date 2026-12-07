@@ -1,5 +1,6 @@
 import { Router } from 'express';
-import { protect, restrictTo } from '../../shared/middlewares/auth.middleware.js';
+import { protect, optionalAuth, restrictTo } from '../../shared/middlewares/auth.middleware.js';
+import { guestIdentityMiddleware } from '../wishlist/middleware/guestIdentity.middleware.js';
 import * as ordersController from './orders.controller.js';
 
 const router = Router();
@@ -7,8 +8,8 @@ const router = Router();
 // ==========================================
 // 1. PUBLIC ORDER PLACEMENT & TRACKING
 // ==========================================
-router.post('/', ordersController.createOrder);
-router.get('/track/:orderNumber', ordersController.trackOrder);
+router.post('/', optionalAuth, guestIdentityMiddleware, ordersController.createOrder);
+router.get('/track/:orderNumber', optionalAuth, guestIdentityMiddleware, ordersController.trackOrder);
 
 // ==========================================
 // 2. ADMIN ORDER MANAGEMENT (STATIC ROUTES FIRST)
@@ -20,7 +21,7 @@ router.get('/admin', protect, restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER', 'STAF
 // Single order details & updates with /admin prefix
 router.get('/admin/:id', protect, restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF'), ordersController.getOrderDetails);
 router.patch('/admin/:id/status', protect, restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF'), ordersController.updateOrderStatus);
-router.patch('/admin/:id/payment', protect, restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF'), ordersController.updateOrderPayment);
+router.patch('/admin/:id/payment', protect, restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'), ordersController.updateOrderPayment);
 
 // List orders when mounted under /api/v1/admin/orders
 router.get('/', protect, restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF'), ordersController.getAdminOrders);
@@ -28,9 +29,9 @@ router.get('/', protect, restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF'), 
 // ==========================================
 // 3. PARAMETERIZED ROUTES (PLACED AFTER ALL STATIC ROUTES)
 // ==========================================
-router.post('/:id/cancel', ordersController.cancelOrder);
+router.post('/:id/cancel', optionalAuth, guestIdentityMiddleware, ordersController.cancelOrder);
 router.patch('/:id/status', protect, restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF'), ordersController.updateOrderStatus);
-router.patch('/:id/payment', protect, restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF'), ordersController.updateOrderPayment);
-router.get('/:id', ordersController.getOrderDetails);
+router.patch('/:id/payment', protect, restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'), ordersController.updateOrderPayment);
+router.get('/:id', optionalAuth, guestIdentityMiddleware, ordersController.getOrderDetails);
 
 export default router;

@@ -8,40 +8,40 @@ const router = Router();
 router.post('/', controller.submitInquiry);
 router.get('/status', controller.getStatus);
 
-// 2. Protected Staff & Management Endpoints
+// 2. Protected Admin Endpoints
 router.get(
   '/stats',
   protect,
-  restrictTo('SUPERADMIN', 'MANAGER', 'STAFF'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'),
   controller.getContactStats
 );
 
 router.get(
   '/',
   protect,
-  restrictTo('SUPERADMIN', 'MANAGER', 'STAFF'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'),
   controller.getInquiries
 );
 
 router.get(
   '/:id',
   protect,
-  restrictTo('SUPERADMIN', 'MANAGER', 'STAFF'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'),
   controller.getInquiryById
 );
 
 router.patch(
   '/:id',
   protect,
-  restrictTo('SUPERADMIN', 'MANAGER', 'STAFF'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'),
   controller.updateInquiry
 );
 
-// 3. Superadmin Maintenance Endpoint
+// 3. Admin Delete Endpoint
 router.delete(
   '/:id',
   protect,
-  restrictTo('SUPERADMIN'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'),
   controller.deleteInquiry
 );
 

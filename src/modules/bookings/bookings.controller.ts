@@ -9,6 +9,7 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
     success: true,
     bookingId: result.bookingId,
     bookingRef: result.bookingRef,
+    trackingToken: result.trackingToken,
     message: 'Your table reservation inquiry has been received. Our host will confirm availability with you shortly.',
     booking: result.booking,
     confirmation: result.confirmation,
@@ -17,7 +18,17 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
 
 export const getBookingByRef = catchAsync(async (req: Request, res: Response) => {
   const ref = Array.isArray(req.params.ref) ? req.params.ref[0] : req.params.ref;
-  const confirmation = await bookingsService.getBookingByRef(String(ref));
+  const headerToken = req.headers['x-tracking-token'];
+  const trackingToken =
+    (typeof req.query.token === 'string' && req.query.token) ||
+    (Array.isArray(headerToken) ? headerToken[0] : headerToken) ||
+    undefined;
+  const phone = typeof req.query.phone === 'string' ? req.query.phone : undefined;
+  const confirmation = await bookingsService.getBookingByRef(String(ref), {
+    user: (req as AuthenticatedRequest).user,
+    phone,
+    trackingToken,
+  });
   res.status(200).json({
     success: true,
     confirmation,

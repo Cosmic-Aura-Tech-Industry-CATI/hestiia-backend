@@ -41,6 +41,10 @@ const orderSchema = new Schema<IOrderDocument>(
       type: String,
       trim: true,
     },
+    guestId: {
+      type: String,
+      trim: true,
+    },
     customerName: {
       type: String,
       required: [true, 'Customer name is required'],
@@ -103,8 +107,8 @@ const orderSchema = new Schema<IOrderDocument>(
     grandTotalInPaise: { type: Number, min: 0 },
     paymentMethod: {
       type: String,
-      enum: ['online', 'cod', 'upi'],
-      default: 'cod',
+      enum: ['upi', 'qr', 'cod'],
+      default: 'upi',
     },
     paymentStatus: {
       type: String,
@@ -122,7 +126,7 @@ const orderSchema = new Schema<IOrderDocument>(
       default: '',
     },
     cancellationReason: { type: String, trim: true },
-    cancelledAt: { type: String },
+    cancelledAt: { type: Date },
     cancelledBy: { type: String, trim: true },
     statusHistory: {
       type: [statusHistorySchema],
@@ -141,6 +145,7 @@ const orderSchema = new Schema<IOrderDocument>(
       transform: (_doc, ret: any) => {
         ret.id = ret._id ? ret._id.toString() : ret.id;
         delete ret.__v;
+        delete ret.guestId;
         return ret;
       },
     },
@@ -148,10 +153,13 @@ const orderSchema = new Schema<IOrderDocument>(
 );
 
 // High-performance query indexes
-orderSchema.index({ idempotencyKey: 1 }, { sparse: true });
+orderSchema.index({ idempotencyKey: 1 }, { unique: true, sparse: true });
 orderSchema.index({ invoiceNumber: 1 });
 orderSchema.index({ customerPhone: 1, createdAt: -1 });
+orderSchema.index({ guestId: 1, createdAt: -1 });
+orderSchema.index({ orderStatus: 1, createdAt: -1 });
 orderSchema.index({ orderStatus: 1, paymentStatus: 1, createdAt: -1 });
+orderSchema.index({ fulfillmentType: 1, createdAt: -1 });
 orderSchema.index({ fulfillmentType: 1, orderStatus: 1, createdAt: -1 });
 orderSchema.index({ paymentStatus: 1, createdAt: -1 });
 orderSchema.index({ createdAt: -1 });

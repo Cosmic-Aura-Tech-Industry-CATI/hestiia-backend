@@ -69,7 +69,6 @@ const promotionSchema = new Schema<IPromotionDocument>(
     isActive: {
       type: Boolean,
       default: true,
-      index: true,
     },
     displayOrder: {
       type: Number,

@@ -2,10 +2,78 @@ import { eventBus, DOMAIN_EVENTS } from './eventBus.js';
 import { ordersService } from '../modules/orders/orders.service.js';
 import { paymentsService } from '../modules/payments/payments.service.js';
 import { loyaltyService } from '../modules/loyalty/loyalty.service.js';
+import { notificationsService } from '../modules/notifications/notifications.service.js';
 import { broadcast } from '../sockets/socketServer.js';
 import { logger } from '../config/logger.js';
 
 let initialized = false;
+
+function sanitizeSocketOrder(order: any, forCustomerRoom = false) {
+  if (!order) return order;
+  const id = order._id ? String(order._id) : order.id || '';
+  const sanitizedHistory = Array.isArray(order.statusHistory)
+    ? order.statusHistory.map((sh: any) => ({
+        status: sh?.status,
+        timestamp: sh?.timestamp,
+        note: sh?.note || '',
+        ...(forCustomerRoom ? {} : { actor: sh?.actor || 'System' }),
+      }))
+    : [];
+
+  return {
+    id,
+    orderNumber: order.orderNumber,
+    invoiceNumber: order.invoiceNumber,
+    customerName: order.customerName,
+    ...(forCustomerRoom ? {} : { customerPhone: order.customerPhone, customerEmail: order.customerEmail }),
+    deliveryAddress: order.deliveryAddress,
+    fulfillmentType: order.fulfillmentType,
+    items: Array.isArray(order.items) ? order.items : [],
+    subtotal: order.subtotal,
+    subtotalInPaise: order.subtotalInPaise,
+    taxAmount: order.taxAmount,
+    taxInPaise: order.taxInPaise,
+    deliveryCharge: order.deliveryCharge,
+    deliveryInPaise: order.deliveryInPaise,
+    discountAmount: order.discountAmount,
+    discountInPaise: order.discountInPaise,
+    grandTotal: order.grandTotal,
+    grandTotalInPaise: order.grandTotalInPaise,
+    paymentMethod: order.paymentMethod,
+    paymentStatus: order.paymentStatus,
+    orderStatus: order.orderStatus,
+    ...(order.deliveryPersonnel ? { deliveryPersonnel: order.deliveryPersonnel } : {}),
+    ...(order.cancellationReason ? { cancellationReason: order.cancellationReason } : {}),
+    ...(order.cancelledAt ? { cancelledAt: order.cancelledAt } : {}),
+    notes: order.notes || '',
+    statusHistory: sanitizedHistory,
+    createdAt: order.createdAt,
+    updatedAt: order.updatedAt,
+  };
+}
+
+function sanitizeSocketPayment(payment: any, forCustomerRoom = false) {
+  if (!payment) return payment;
+  const id = payment._id ? String(payment._id) : payment.id || '';
+  return {
+    id,
+    paymentReference: payment.paymentReference,
+    orderId: payment.orderId,
+    orderNumber: payment.orderNumber,
+    amount: payment.amount,
+    amountInPaise: payment.amountInPaise,
+    paymentMethod: payment.paymentMethod,
+    paymentStatus: payment.paymentStatus,
+    transactionDate: payment.transactionDate,
+    ...(payment.upiSubmittedAt ? { upiSubmittedAt: payment.upiSubmittedAt } : {}),
+    ...(payment.upiVerifiedAt ? { upiVerifiedAt: payment.upiVerifiedAt } : {}),
+    ...(payment.refundAmount !== undefined ? { refundAmount: payment.refundAmount } : {}),
+    ...(payment.refundReference ? { refundReference: payment.refundReference } : {}),
+    ...(payment.refundReason ? { refundReason: payment.refundReason } : {}),
+    ...(payment.refundedAt ? { refundedAt: payment.refundedAt } : {}),
+    ...(forCustomerRoom ? {} : { upiUtr: payment.upiUtr }),
+  };
+}
 
 export function registerOrderAndPaymentEventHandlers() {
   if (initialized) return;
@@ -18,29 +86,32 @@ export function registerOrderAndPaymentEventHandlers() {
     try {
       const order = await ordersService.handlePaymentPaidEvent(payload);
       const orderNumber = payload?.payment?.orderNumber || (order ? order.orderNumber : undefined);
+      const customerPayment = sanitizeSocketPayment(payload?.payment, true);
+      const opsPayment = sanitizeSocketPayment(payload?.payment, false);
+      const opsOrder = sanitizeSocketOrder(order, false);
 
       if (orderNumber) {
         broadcast(`room:order:${orderNumber}`, 'order:payment:paid', {
           orderNumber,
-          payment: payload.payment,
+          payment: customerPayment,
           orderStatus: order ? order.orderStatus : undefined,
         });
       }
 
       broadcast('room:admin:orders', 'order:payment:paid', {
         orderNumber,
-        payment: payload.payment,
-        order,
+        payment: opsPayment,
+        order: opsOrder,
       });
 
       broadcast('room:admin:payments', 'payment:received', {
-        payment: payload.payment,
+        payment: opsPayment,
       });
 
       // Notify kitchen display system (KDS) of newly confirmed order ready for prep
       if (order && order.orderStatus === 'confirmed') {
         broadcast('room:kds:kitchen', 'kds:order:new', {
-          order,
+          order: opsOrder,
           timestamp: new Date().toISOString(),
         });
       }
@@ -60,18 +131,30 @@ export function registerOrderAndPaymentEventHandlers() {
   eventBus.on(DOMAIN_EVENTS.PAYMENT_FAILED, (payload) => {
     const orderNumber = payload?.payment?.orderNumber || payload?.orderNumber;
     if (orderNumber) {
-      broadcast(`room:order:${orderNumber}`, 'order:payment:failed', payload);
+      broadcast(`room:order:${orderNumber}`, 'order:payment:failed', {
+        payment: sanitizeSocketPayment(payload?.payment, true),
+        reason: payload?.reason,
+      });
     }
-    broadcast('room:admin:orders', 'order:payment:failed', payload);
+    broadcast('room:admin:orders', 'order:payment:failed', {
+      payment: sanitizeSocketPayment(payload?.payment, false),
+      actor: payload?.actor,
+      reason: payload?.reason,
+    });
   });
 
-  // 3. Order Created Event -> Broadcast to Admin & Customer room
+  // 3. Order Created Event -> Broadcast to Admin/Customer & Create Full-Detail Notification
   eventBus.on(DOMAIN_EVENTS.ORDER_CREATED, (payload) => {
     const orderNumber = payload?.order?.orderNumber;
     if (orderNumber) {
-      broadcast(`room:order:${orderNumber}`, 'order:created', payload.order);
+      broadcast(`room:order:${orderNumber}`, 'order:created', sanitizeSocketOrder(payload.order, true));
     }
-    broadcast('room:admin:orders', 'order:created', payload.order);
+    broadcast('room:admin:orders', 'order:created', sanitizeSocketOrder(payload.order, false));
+    if (payload?.order) {
+      notificationsService.notifyOrderCreated(payload.order).catch((err: any) => {
+        logger.warn(`[DomainEvents] Failed to create order notification for ${orderNumber}: ${err?.message}`);
+      });
+    }
   });
 
   // 4. Order Status Changed Event -> Synchronize KDS, Admin, Customer
@@ -79,12 +162,18 @@ export function registerOrderAndPaymentEventHandlers() {
     const orderNumber = payload?.order?.orderNumber;
     if (orderNumber) {
       broadcast(`room:order:${orderNumber}`, 'order:status:updated', {
-        order: payload.order,
+        order: sanitizeSocketOrder(payload.order, true),
         status: payload.newStatus,
       });
     }
-    broadcast('room:admin:orders', 'order:status:updated', payload);
-    broadcast('room:kds:kitchen', 'kds:order:status:updated', payload);
+    const opsPayload = {
+      order: sanitizeSocketOrder(payload.order, false),
+      previousStatus: payload.previousStatus,
+      newStatus: payload.newStatus,
+      actor: payload.actor,
+    };
+    broadcast('room:admin:orders', 'order:status:updated', opsPayload);
+    broadcast('room:kds:kitchen', 'kds:order:status:updated', opsPayload);
   });
 
   // 5. Order Cancelled Event -> Auto-refund if paid & alert Kitchen
@@ -116,9 +205,16 @@ export function registerOrderAndPaymentEventHandlers() {
       }
 
       if (orderNumber) {
-        broadcast(`room:order:${orderNumber}`, 'order:cancelled', { order, reason, actor });
+        broadcast(`room:order:${orderNumber}`, 'order:cancelled', {
+          order: sanitizeSocketOrder(order, true),
+          reason,
+        });
       }
-      broadcast('room:admin:orders', 'order:cancelled', { order, reason, actor });
+      broadcast('room:admin:orders', 'order:cancelled', {
+        order: sanitizeSocketOrder(order, false),
+        reason,
+        actor,
+      });
       broadcast('room:kds:kitchen', 'kds:order:cancelled', { orderNumber, reason });
     } catch (err: any) {
       logger.error(`[DomainEvents Error - ORDER_CANCELLED] ${err?.message}`);
@@ -127,7 +223,10 @@ export function registerOrderAndPaymentEventHandlers() {
 
   // 6. Manual UPI Submitted -> Notify Admin / Cashier Dashboard
   eventBus.on(DOMAIN_EVENTS.PAYMENT_UPI_SUBMITTED, (payload) => {
-    broadcast('room:admin:payments', 'payment:upi:pending', payload);
+    broadcast('room:admin:payments', 'payment:upi:pending', {
+      payment: sanitizeSocketPayment(payload?.payment, false),
+      upiUtr: payload?.upiUtr,
+    });
     broadcast('room:admin:orders', 'order:upi:pending', {
       orderNumber: payload?.payment?.orderNumber,
       upiUtr: payload?.upiUtr,
@@ -138,10 +237,18 @@ export function registerOrderAndPaymentEventHandlers() {
   eventBus.on(DOMAIN_EVENTS.PAYMENT_REFUNDED, (payload) => {
     const orderNumber = payload?.payment?.orderNumber;
     if (orderNumber) {
-      broadcast(`room:order:${orderNumber}`, 'order:payment:refunded', payload);
+      broadcast(`room:order:${orderNumber}`, 'order:payment:refunded', {
+        payment: sanitizeSocketPayment(payload?.payment, true),
+        reason: payload?.reason,
+      });
     }
-    broadcast('room:admin:payments', 'payment:refunded', payload);
-    broadcast('room:admin:orders', 'order:payment:refunded', payload);
+    const opsRefundPayload = {
+      payment: sanitizeSocketPayment(payload?.payment, false),
+      actor: payload?.actor,
+      reason: payload?.reason,
+    };
+    broadcast('room:admin:payments', 'payment:refunded', opsRefundPayload);
+    broadcast('room:admin:orders', 'order:payment:refunded', opsRefundPayload);
   });
 }
 

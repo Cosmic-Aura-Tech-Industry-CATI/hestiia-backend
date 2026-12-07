@@ -5,7 +5,7 @@ export interface IMediaModerationDocument extends Omit<IMediaModeration, 'id' | 
 
 const MediaModerationSchema = new Schema<IMediaModerationDocument>(
   {
-    mediaId: { type: String, required: true, index: true },
+    mediaId: { type: String, required: true },
     reviewedBy: { type: String, required: true, trim: true },
     action: {
       type: String,

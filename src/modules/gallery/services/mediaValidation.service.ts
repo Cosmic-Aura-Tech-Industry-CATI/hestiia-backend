@@ -1,7 +1,7 @@
 import mongoose from 'mongoose';
 import { AppError } from '../../../shared/utils/appError.js';
 
-const ALLOWED_MIME_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
+const ALLOWED_MIME_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif'];
 const MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024; // 5MB
 const MAX_CAPTION_LENGTH = 500;
 const MAX_TITLE_LENGTH = 150;

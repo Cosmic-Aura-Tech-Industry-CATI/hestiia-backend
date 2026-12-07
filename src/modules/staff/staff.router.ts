@@ -11,31 +11,31 @@ router.use(protect);
 
 router.get(
   '/kitchen/orders',
-  restrictTo('SUPERADMIN', 'MANAGER', 'STAFF', 'CHEF'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF', 'CHEF'),
   controller.getKitchenOrders
 );
 
 router.patch(
   '/kitchen/orders/:id/ready',
-  restrictTo('SUPERADMIN', 'MANAGER', 'STAFF', 'CHEF'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF', 'CHEF'),
   controller.markOrderReady
 );
 
 router.patch(
   '/kitchen/orders/:id/preparing',
-  restrictTo('SUPERADMIN', 'MANAGER', 'STAFF', 'CHEF'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF', 'CHEF'),
   controller.markOrderPreparing
 );
 
 router.patch(
   '/kitchen/orders/:id/status',
-  restrictTo('SUPERADMIN', 'MANAGER', 'STAFF', 'CHEF'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF', 'CHEF'),
   controller.updateKitchenOrderStatus
 );
 
 router.get(
   '/kitchen/stats',
-  restrictTo('SUPERADMIN', 'MANAGER', 'STAFF', 'CHEF'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF', 'CHEF'),
   controller.getKitchenStats
 );
 
@@ -45,7 +45,7 @@ router.get(
 
 router.get(
   '/tables',
-  restrictTo('SUPERADMIN', 'MANAGER', 'STAFF'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF'),
   controller.getStaffTables
 );
 
@@ -55,31 +55,31 @@ router.get(
 
 router.post(
   '/shifts/clock-in',
-  restrictTo('SUPERADMIN', 'MANAGER', 'STAFF', 'CHEF', 'DELIVERY'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF', 'CHEF', 'DELIVERY'),
   controller.clockIn
 );
 
 router.post(
   '/shifts/clock-out',
-  restrictTo('SUPERADMIN', 'MANAGER', 'STAFF', 'CHEF', 'DELIVERY'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF', 'CHEF', 'DELIVERY'),
   controller.clockOut
 );
 
 router.post(
   '/shifts/:id/clock-out',
-  restrictTo('SUPERADMIN', 'MANAGER', 'STAFF', 'CHEF', 'DELIVERY'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF', 'CHEF', 'DELIVERY'),
   controller.clockOut
 );
 
 router.get(
   '/shifts/active',
-  restrictTo('SUPERADMIN', 'MANAGER', 'STAFF'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF'),
   controller.getActiveShifts
 );
 
 router.get(
   '/shifts',
-  restrictTo('SUPERADMIN', 'MANAGER'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'),
   controller.getShifts
 );
 
@@ -89,25 +89,25 @@ router.get(
 
 router.get(
   '/members',
-  restrictTo('SUPERADMIN', 'MANAGER'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'),
   controller.getStaffMembers
 );
 
 router.get(
   '/members/:id',
-  restrictTo('SUPERADMIN', 'MANAGER'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'),
   controller.getStaffMemberById
 );
 
 router.post(
   '/members',
-  restrictTo('SUPERADMIN', 'MANAGER'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'),
   controller.createStaffMember
 );
 
 router.patch(
   '/members/:id',
-  restrictTo('SUPERADMIN', 'MANAGER'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'),
   controller.updateStaffMember
 );
 

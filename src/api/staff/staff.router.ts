@@ -6,10 +6,14 @@ import { requireAuth } from '../../shared/middlewares/auth.middleware.js';
 const router = Router();
 
 // ==========================================
-// 1. PUBLIC STAFF AUTHENTICATION (STAFF LOGIN)
+// 1. PUBLIC STAFF AUTHENTICATION (STAFF LOGIN + OTP VERIFY)
 // ==========================================
 router.post('/auth/login', authController.staffLogin);
 router.post('/login', authController.staffLogin);
+router.post('/auth/verify-otp', authController.staffVerifyOtp);
+router.post('/verify-otp', authController.staffVerifyOtp);
+router.post('/auth/resend-otp', authController.resendOtp);
+router.post('/resend-otp', authController.resendOtp);
 router.post('/auth/refresh', authController.refresh);
 router.post('/refresh', authController.refresh);
 

@@ -9,7 +9,9 @@ const router = Router();
 // ==========================================
 router.post('/login', authController.login);
 router.post('/admin/login', authController.adminLogin);
+router.post('/admin/verify-otp', authController.adminVerifyOtp);
 router.post('/staff/login', authController.staffLogin);
+router.post('/staff/verify-otp', authController.staffVerifyOtp);
 router.post('/verify-otp', authController.verifyOtp);
 router.post('/resend-otp', authController.resendOtp);
 router.post('/refresh', authController.refresh);

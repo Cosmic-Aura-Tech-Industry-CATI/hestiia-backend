@@ -184,7 +184,6 @@ export interface PaymentAnalytics {
   cancelledOrRefundedPayments: number;
   paymentSuccessRate: number;
   paymentMethodDistribution: {
-    online: number;
     upi: number;
     cod: number;
   };

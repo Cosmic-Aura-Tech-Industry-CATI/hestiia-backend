@@ -40,7 +40,18 @@ export const getDeliveryByOrder = catchAsync(async (req: Request, res: Response)
   const orderNumber = Array.isArray(req.params.orderNumber)
     ? req.params.orderNumber[0]
     : req.params.orderNumber;
-  const result = await deliveryService.getDeliveryByOrder(orderNumber);
+  const headerToken = req.headers['x-tracking-token'];
+  const trackingToken =
+    (typeof req.query.token === 'string' && req.query.token) ||
+    (Array.isArray(headerToken) ? headerToken[0] : headerToken) ||
+    undefined;
+  const phone = typeof req.query.phone === 'string' ? req.query.phone : undefined;
+  const result = await deliveryService.getDeliveryByOrder(orderNumber, {
+    user: (req as any).user,
+    guestId: req.guestId,
+    phone,
+    trackingToken,
+  });
   sendSuccess(res, { tracking: result });
 });
 
