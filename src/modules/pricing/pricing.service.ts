@@ -1,14 +1,40 @@
 import mongoose from 'mongoose';
 import { PricingRule, type IPricingRuleDocument } from './pricing.model.js';
 import { Setting } from '../settings/setting.model.js';
+import { MenuItem } from '../menu/menu.model.js';
+import { LoyaltyAccount } from '../loyalty/loyalty.model.js';
 import { offersService } from '../offers/offers.service.js';
 import { deliveryService } from '../delivery/delivery.service.js';
+import { taxService } from '../tax/tax.service.js';
+import { escapeRegex } from '../../shared/utils/index.js';
 import { BadRequestError, NotFoundError } from '../../shared/errors/index.js';
 import type {
   IPricingRule,
   BillQuoteRequest,
   BillQuoteBreakdown,
 } from './pricing.interface.js';
+
+function pickPricingRuleFields(data: Partial<IPricingRule>): Partial<IPricingRule> {
+  const allowed: (keyof IPricingRule)[] = [
+    'name',
+    'ruleType',
+    'description',
+    'rate',
+    'isPercentage',
+    'applicableFulfillment',
+    'minOrderValue',
+    'timeWindow',
+    'isActive',
+    'priority',
+  ];
+  const out: Partial<IPricingRule> = {};
+  for (const key of allowed) {
+    if (data[key] !== undefined) {
+      (out as any)[key] = data[key];
+    }
+  }
+  return out;
+}
 
 // Pre-seeded standard restaurant pricing & tax rules
 const defaultPricingRules: IPricingRule[] = [
@@ -70,13 +96,58 @@ export const pricingService = {
 
     const fulfillmentType = req.fulfillmentType || 'delivery';
 
-    // 1. Calculate Gross Subtotal in Integer Paise
+    // 1. Server-verified MenuItem pricing & Integer Paise Subtotal
     let subtotalPaise = 0;
     let itemCount = 0;
+
+    const rawDishIds = req.items.map((i) => String(i.dishId || '').trim()).filter(Boolean);
+    const validIds = rawDishIds.filter((id) => mongoose.Types.ObjectId.isValid(id));
+    const slugs = rawDishIds.filter((id) => !mongoose.Types.ObjectId.isValid(id));
+    const itemNames = req.items.map((i) => String(i.name || '').trim()).filter(Boolean);
+
+    const dishMap = new Map<string, any>();
+    if (mongoose.connection.readyState === 1) {
+      const orClauses: any[] = [];
+      if (validIds.length > 0) orClauses.push({ _id: { $in: validIds } });
+      if (slugs.length > 0) orClauses.push({ slug: { $in: slugs } });
+      if (itemNames.length > 0) {
+        orClauses.push({ name: { $in: itemNames.map((n) => new RegExp(`^${escapeRegex(n)}$`, 'i')) } });
+      }
+      if (orClauses.length > 0) {
+        const dishes = await MenuItem.find({ $or: orClauses }).select('name slug price available').lean();
+        for (const d of dishes) {
+          if (d._id) dishMap.set(d._id.toString(), d);
+          if (d.slug) dishMap.set(d.slug.toLowerCase(), d);
+          if (d.name) dishMap.set(d.name.toLowerCase(), d);
+        }
+      }
+    }
+
     for (const item of req.items) {
-      const price = Math.max(0, Number(item.price) || 0);
-      const qty = Math.max(1, Math.floor(Number(item.quantity) || 1));
-      subtotalPaise += Math.round(price * 100) * qty;
+      const qtyRaw = Number(item.quantity ?? 1);
+      if (!Number.isFinite(qtyRaw) || qtyRaw < 1 || qtyRaw > 99) {
+        throw new BadRequestError('Item quantity must be between 1 and 99.');
+      }
+      const qty = Math.floor(qtyRaw);
+      const idKey = String(item.dishId || '').trim();
+      const nameKey = String(item.name || '').trim().toLowerCase();
+      const matchedDish =
+        (idKey && (dishMap.get(idKey) || dishMap.get(idKey.toLowerCase()))) ||
+        (nameKey && dishMap.get(nameKey));
+
+      let verifiedPrice = 0;
+      if (matchedDish) {
+        if (matchedDish.available === false) {
+          throw new BadRequestError(`'${matchedDish.name}' is currently unavailable.`);
+        }
+        verifiedPrice = Number(matchedDish.price) || 0;
+      } else if (idKey && mongoose.connection.readyState === 1) {
+        throw new BadRequestError(`Dish '${idKey}' not found in active menu.`);
+      } else {
+        verifiedPrice = Math.max(0, Number(item.price) || 0);
+      }
+
+      subtotalPaise += Math.round(verifiedPrice * 100) * qty;
       itemCount += qty;
     }
 
@@ -104,9 +175,23 @@ export const pricingService = {
       }
     }
 
-    // 4. Loyalty Points Redemption Discount (1 point = ₹0.50 = 50 paise)
+    // 4. Loyalty Points Redemption Discount (verified against LoyaltyAccount; 1 point = ₹0.50 = 50 paise)
     if (req.loyaltyPointsToRedeem && req.loyaltyPointsToRedeem > 0) {
-      const loyaltyDiscountPaise = Math.round(req.loyaltyPointsToRedeem * 50);
+      const pointsRequested = Math.floor(Number(req.loyaltyPointsToRedeem));
+      if (!Number.isFinite(pointsRequested) || pointsRequested <= 0) {
+        throw new BadRequestError('Loyalty points to redeem must be a positive integer.');
+      }
+      const phone = String(req.customerPhone || req.phone || '').trim();
+      if (!phone) {
+        throw new BadRequestError('Phone number is required to validate loyalty points redemption.');
+      }
+      if (mongoose.connection.readyState === 1) {
+        const account = await LoyaltyAccount.findOne({ phone }).select('currentPoints').lean();
+        if (!account || account.currentPoints < pointsRequested) {
+          throw new BadRequestError('Insufficient loyalty points balance for this redemption.');
+        }
+      }
+      const loyaltyDiscountPaise = Math.round(pointsRequested * 50);
       discountPaise += loyaltyDiscountPaise;
     }
 
@@ -140,9 +225,10 @@ export const pricingService = {
     // 6. Taxable Base Calculation
     const taxablePaise = Math.max(0, subtotalPaise + packagingPaise - discountPaise);
 
-    // 7. Taxes: CGST (2.5%) & SGST (2.5%) = 5% Total GST
-    const cgstPaise = Math.round((taxablePaise * 2.5) / 100);
-    const sgstPaise = Math.round((taxablePaise * 2.5) / 100);
+    // 7. Dynamic Taxes via TaxService (CGST + SGST)
+    const taxConfig = await taxService.getConfig();
+    const cgstPaise = Math.round((taxablePaise * taxConfig.cgstPercent) / 100);
+    const sgstPaise = Math.round((taxablePaise * taxConfig.sgstPercent) / 100);
     const totalTaxPaise = cgstPaise + sgstPaise;
 
     // 8. Service Charge (Dine-in only if enabled)
@@ -233,8 +319,9 @@ export const pricingService = {
       throw new BadRequestError('Valid rule rate is required');
     }
 
+    const safeInput = pickPricingRuleFields(ruleData);
     const payload: Partial<IPricingRule> = {
-      ...ruleData,
+      ...safeInput,
       name,
       rate: Number(ruleData.rate),
       isActive: ruleData.isActive !== undefined ? Boolean(ruleData.isActive) : true,
@@ -263,14 +350,19 @@ export const pricingService = {
     const cleanId = String(id || '').trim();
     if (!cleanId) throw new BadRequestError('Rule ID is required');
 
+    const safeUpdates = pickPricingRuleFields(updateData);
     let updatedDoc: any = null;
     if (mongoose.connection.readyState === 1 && mongoose.isValidObjectId(cleanId)) {
-      updatedDoc = await PricingRule.findByIdAndUpdate(cleanId, { $set: updateData }, { new: true }).lean();
+      updatedDoc = await PricingRule.findByIdAndUpdate(
+        cleanId,
+        { $set: safeUpdates },
+        { new: true, runValidators: true }
+      ).lean();
     }
 
     const idx = fallbackRulesStore.findIndex((r) => r.id === cleanId);
     if (idx !== -1) {
-      fallbackRulesStore[idx] = { ...fallbackRulesStore[idx], ...updateData, updatedAt: new Date().toISOString() };
+      fallbackRulesStore[idx] = { ...fallbackRulesStore[idx], ...safeUpdates, updatedAt: new Date().toISOString() };
       if (!updatedDoc) updatedDoc = fallbackRulesStore[idx];
     }
 
@@ -302,12 +394,13 @@ export const pricingService = {
   },
 
   /**
-   * Instant tax estimation helper
+   * Instant tax estimation helper (dynamic rate via TaxService)
    */
-  getTaxEstimate(amount: number): { taxableAmount: number; cgst: number; sgst: number; totalTax: number } {
+  async getTaxEstimate(amount: number): Promise<{ taxableAmount: number; cgst: number; sgst: number; totalTax: number }> {
     const amt = Math.max(0, Number(amount) || 0);
-    const cgst = Number(((amt * 2.5) / 100).toFixed(2));
-    const sgst = Number(((amt * 2.5) / 100).toFixed(2));
+    const config = await taxService.getConfig();
+    const cgst = Number(((amt * config.cgstPercent) / 100).toFixed(2));
+    const sgst = Number(((amt * config.sgstPercent) / 100).toFixed(2));
     return {
       taxableAmount: amt,
       cgst,

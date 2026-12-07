@@ -16,7 +16,6 @@ const otpSchema = new Schema<IOtpDocument>(
       required: [true, 'Email is required for OTP authentication'],
       lowercase: true,
       trim: true,
-      index: true,
     },
     phone: {
       type: String,
@@ -78,11 +77,11 @@ otpSchema.methods.isExpired = function (): boolean {
 
 otpSchema.methods.incrementAttempts = async function (): Promise<void> {
   this.attempts += 1;
-  await this.save({ validateBeforeSave: false });
-
   if (this.attempts >= 5) {
+    await this.deleteOne().catch(() => {});
     throw new AppError('Too many incorrect OTP attempts. Please request a new verification code.', 429);
   }
+  await this.save({ validateBeforeSave: false });
 };
 
 export const Otp = (mongoose.models.Otp as IOtpModel) || mongoose.model<IOtpDocument, IOtpModel>('Otp', otpSchema);

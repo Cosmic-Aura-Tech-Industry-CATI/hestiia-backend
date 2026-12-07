@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import mongoose from 'mongoose';
@@ -40,15 +41,37 @@ function sanitizeUser(user: IUserDocument | any): IAdminUser {
     username: user.username,
     role: canonicalRole,
     status: (user.status || (user.active ? 'ACTIVE' : 'INACTIVE')) as UserStatus,
-    tokenVersion: user.tokenVersion || 0,
     lastLogin: user.lastLogin,
     createdAt: user.createdAt,
     updatedAt: user.updatedAt,
   };
 }
 
-// In-memory rate limiting tracker for failed attempts
-const loginAttempts: Record<string, { count: number; lockUntil: number }> = {};
+// In-memory rate limiting tracker for failed attempts & OTP resend cooldowns (bounded)
+const loginAttempts = new Map<string, { count: number; lockUntil: number; lastAttempt: number }>();
+const otpResendTracker = new Map<string, { count: number; lastResentAt: number }>();
+const MAX_LOGIN_ATTEMPT_ENTRIES = 5000;
+
+function cleanupResendTracker(now: number) {
+  if (otpResendTracker.size <= MAX_LOGIN_ATTEMPT_ENTRIES) return;
+  for (const [k, v] of otpResendTracker.entries()) {
+    if (now - v.lastResentAt > 15 * 60 * 1000) otpResendTracker.delete(k);
+  }
+}
+
+function cleanupLoginAttempts(now: number) {
+  if (loginAttempts.size <= MAX_LOGIN_ATTEMPT_ENTRIES) return;
+  for (const [key, entry] of loginAttempts.entries()) {
+    if (entry.lockUntil <= now && now - entry.lastAttempt > 15 * 60 * 1000) {
+      loginAttempts.delete(key);
+    }
+  }
+  while (loginAttempts.size > MAX_LOGIN_ATTEMPT_ENTRIES) {
+    const oldestKey = loginAttempts.keys().next().value;
+    if (!oldestKey) break;
+    loginAttempts.delete(oldestKey);
+  }
+}
 
 export const authService = {
   /**
@@ -98,11 +121,14 @@ export const authService = {
 
     const cleanInput = identifier.trim().toLowerCase();
     const attemptKey = `${ip}_${cleanInput}`;
+    const accountAttemptKey = `acct_${cleanInput}`;
     const now = Date.now();
-    const attempt = loginAttempts[attemptKey];
+    const attempt = loginAttempts.get(attemptKey);
+    const accountAttempt = loginAttempts.get(accountAttemptKey);
 
-    if (attempt && attempt.lockUntil > now) {
-      const remainingSeconds = Math.ceil((attempt.lockUntil - now) / 1000);
+    if ((attempt && attempt.lockUntil > now) || (accountAttempt && accountAttempt.lockUntil > now)) {
+      const lockUntil = Math.max(attempt?.lockUntil || 0, accountAttempt?.lockUntil || 0);
+      const remainingSeconds = Math.ceil((lockUntil - now) / 1000);
       throw new AppError(
         `Too many failed login attempts. Please wait ${remainingSeconds} seconds before trying again.`,
         429
@@ -139,14 +165,14 @@ export const authService = {
     }
 
     if (!user) {
-      this.recordFailedAttempt(attemptKey, cleanInput, ip);
+      this.recordFailedAttempt(attemptKey, accountAttemptKey, cleanInput, ip);
       throw new AppError('Invalid credentials. Please verify your email/username and password.', 401);
     }
 
     // 2. Securely verify password with bcrypt
     const isPasswordValid = await user.comparePassword(password);
     if (!isPasswordValid) {
-      this.recordFailedAttempt(attemptKey, cleanInput, ip);
+      this.recordFailedAttempt(attemptKey, accountAttemptKey, cleanInput, ip);
       throw new AppError('Invalid credentials. Please verify your email/username and password.', 401);
     }
 
@@ -166,18 +192,120 @@ export const authService = {
       );
     }
 
-    // Reset failed counter
-    delete loginAttempts[attemptKey];
+    // Reset failed counters upon valid credentials
+    loginAttempts.delete(attemptKey);
+    loginAttempts.delete(accountAttemptKey);
 
-    // 5. Create a direct authenticated session. OTP verification is disabled.
-    const { accessToken, refreshToken } = this.generateTokenPair(user);
+    // 5. Trigger mandatory Email OTP verification (LOGIN_2FA)
+    const otpResult = await otpService.generateAndSendOtp(
+      String(user._id),
+      user.email,
+      'LOGIN_2FA',
+      user.name
+    );
 
     db.logAudit(
-      requiredRole ? `AUTH_${requiredRole}_LOGIN_SUCCESS` : 'AUTH_LOGIN_SUCCESS',
+      requiredRole ? `AUTH_${requiredRole}_OTP_SENT` : 'AUTH_LOGIN_OTP_SENT',
       user.email,
-      `User authenticated as ${userRole} via ${requiredRole || 'Standard'} portal`,
+      `Password verified for ${userRole}; 2FA OTP dispatched to ${otpResult.maskedEmail}`,
       ip
     );
+
+    return {
+      success: true,
+      requireOtp: true,
+      otpSessionId: otpResult.otpSessionId,
+      maskedEmail: otpResult.maskedEmail,
+      expiresInSeconds: otpResult.expiresInSeconds,
+      message: otpResult.message,
+    };
+  },
+
+  /**
+   * Helper to record brute-force login attempts
+   */
+  recordFailedAttempt(attemptKey: string, accountAttemptKey: string, identifier: string, ip: string) {
+    const now = Date.now();
+    cleanupLoginAttempts(now);
+    for (const key of [attemptKey, accountAttemptKey]) {
+      const current = loginAttempts.get(key) || { count: 0, lockUntil: 0, lastAttempt: now };
+      current.count += 1;
+      current.lastAttempt = now;
+      if (current.count >= 5) {
+        current.lockUntil = now + 15 * 60 * 1000; // 15-minute lockout
+      }
+      loginAttempts.set(key, current);
+    }
+    db.logAudit('FAILED_LOGIN_ATTEMPT', identifier, `Failed login attempt from IP ${ip}`, ip);
+  },
+
+  /**
+   * Step 2 of Login: Verifies OTP and generates session tokens (access + refresh)
+   */
+  async verifyLoginOtp(identifier: string, otp: string, ip = 'unknown', requiredRole?: 'ADMIN' | 'STAFF') {
+    if (!identifier || !otp) {
+      throw new AppError('Email (or otpSessionId) and 6-digit verification code are required.', 400);
+    }
+
+    let cleanEmail = identifier.trim().toLowerCase();
+    if (!cleanEmail.includes('@')) {
+      const resolvedEmail = await otpService.resolveEmailBySessionId(identifier.trim());
+      if (!resolvedEmail) {
+        throw new AppError('Invalid or expired OTP session. Please sign in again.', 400);
+      }
+      cleanEmail = resolvedEmail;
+    }
+
+    // 1. Verify OTP with MongoDB / fallback Otp store
+    await otpService.verifyOtp(cleanEmail, otp, 'LOGIN_2FA');
+
+    // 2. Fetch authenticated user (MongoDB with in-memory fallback)
+    let user: any = null;
+    if (mongoose.connection.readyState === 1) {
+      user = await userRepository.findByEmail(cleanEmail).catch(() => null);
+    }
+    if (!user) {
+      const storeUser = db.getState().users.find((u) => u.email.toLowerCase() === cleanEmail);
+      if (storeUser) {
+        user = {
+          _id: storeUser.id,
+          id: storeUser.id,
+          name: storeUser.name,
+          email: storeUser.email,
+          username: storeUser.username,
+          role: (storeUser.role || '').toUpperCase() === 'STAFF' ? 'STAFF' : 'ADMIN',
+          status: storeUser.active ? 'ACTIVE' : 'INACTIVE',
+          tokenVersion: storeUser.tokenVersion || 0,
+        };
+      }
+    }
+
+    if (!user) {
+      throw new AppError('Account not found or has been deactivated.', 404);
+    }
+
+    if (user.status === 'INACTIVE') {
+      throw new AppError('Your account has been deactivated. Please contact the Superadmin.', 401);
+    }
+
+    const userRole = ((user.role || '').toUpperCase() === 'STAFF') ? 'STAFF' : 'ADMIN';
+    if (requiredRole === 'ADMIN' && userRole === 'STAFF') {
+      throw new AppError(
+        'Access denied: Staff accounts cannot authenticate into the Admin Management Portal.',
+        403
+      );
+    }
+
+    // 3. Update last login
+    if (typeof user.save === 'function') {
+      user.lastLogin = new Date();
+      await user.save({ validateBeforeSave: false });
+    }
+
+    // 4. Generate JWT tokens
+    const { accessToken, refreshToken } = this.generateTokenPair(user);
+
+    db.logAudit('AUTH_LOGIN_SUCCESS', user.email, `User successfully authenticated as ${userRole} with OTP verification`, ip);
 
     const welcomeMessage = userRole === 'STAFF'
       ? 'Authentication successful. Welcome to Hestiia Staff Operations.'
@@ -195,69 +323,13 @@ export const authService = {
   },
 
   /**
-   * Helper to record brute-force login attempts
-   */
-  recordFailedAttempt(attemptKey: string, identifier: string, ip: string) {
-    const now = Date.now();
-    const current = loginAttempts[attemptKey] || { count: 0, lockUntil: 0 };
-    current.count += 1;
-    if (current.count >= 5) {
-      current.lockUntil = now + 15 * 60 * 1000; // 15-minute lockout
-    }
-    loginAttempts[attemptKey] = current;
-    db.logAudit('FAILED_LOGIN_ATTEMPT', identifier, `Failed login attempt from IP ${ip}`, ip);
-  },
-
-  /**
-   * Step 2 of Login: Verifies OTP and generates session tokens (access + refresh)
-   */
-  async verifyLoginOtp(email: string, otp: string, ip = 'unknown') {
-    if (!email || !otp) {
-      throw new AppError('Email address and 6-digit verification code are required.', 400);
-    }
-
-    const cleanEmail = email.trim().toLowerCase();
-
-    // 1. Verify OTP with MongoDB Atlas Otp collection
-    await otpService.verifyOtp(cleanEmail, otp, 'LOGIN_2FA');
-
-    // 2. Fetch authenticated user
-    const user = await userRepository.findByEmail(cleanEmail);
-    if (!user) {
-      throw new AppError('Account not found or has been deactivated.', 404);
-    }
-
-    if (user.status === 'INACTIVE') {
-      throw new AppError('Your account has been deactivated. Please contact the Superadmin.', 401);
-    }
-
-    // 3. Update last login
-    user.lastLogin = new Date();
-    await user.save({ validateBeforeSave: false });
-
-    // 4. Generate JWT tokens
-    const { accessToken, refreshToken } = this.generateTokenPair(user);
-
-    db.logAudit('AUTH_LOGIN_SUCCESS', user.email, `User successfully authenticated as ${user.role}`, ip);
-
-    return {
-      success: true,
-      message: 'Authentication successful. Welcome to Hestiia Restaurant Administration.',
-      token: accessToken,
-      accessToken,
-      refreshToken,
-      user: sanitizeUser(user),
-    };
-  },
-
-  /**
    * Token Generator for Access Token and Refresh Token
    */
   generateTokenPair(user: IUserDocument | any): { accessToken: string; refreshToken: string } {
     const rawRole = (user.role || '').toUpperCase();
     const canonicalRole: UserRole = rawRole === 'STAFF' ? 'STAFF' : 'ADMIN';
 
-    const payload = {
+    const accessPayload = {
       id: user._id ? String(user._id) : user.id,
       email: user.email,
       name: user.name,
@@ -266,11 +338,16 @@ export const authService = {
       tokenVersion: user.tokenVersion || 0,
     };
 
-    const accessToken = jwt.sign(payload, JWT_ACCESS_SECRET, {
+    const refreshPayload = {
+      ...accessPayload,
+      refreshVersion: user.refreshVersion || 0,
+    };
+
+    const accessToken = jwt.sign(accessPayload, JWT_ACCESS_SECRET, {
       expiresIn: JWT_ACCESS_EXPIRES_IN as any,
     });
 
-    const refreshToken = jwt.sign(payload, JWT_REFRESH_SECRET, {
+    const refreshToken = jwt.sign(refreshPayload, JWT_REFRESH_SECRET, {
       expiresIn: JWT_REFRESH_EXPIRES_IN as any,
     });
 
@@ -278,7 +355,7 @@ export const authService = {
   },
 
   /**
-   * Refresh Token Endpoint with Token Rotation
+   * Refresh Token Endpoint with Single-Use Refresh Rotation
    */
   async refreshTokens(refreshTokenString?: string, ip = 'unknown') {
     if (!refreshTokenString) {
@@ -292,19 +369,55 @@ export const authService = {
       throw new AppError('Invalid or expired refresh token. Please sign in again.', 401);
     }
 
-    const user = await userRepository.findById(decoded.id);
+    let user: any = null;
+    let storeUserRef: any = null;
+    if (mongoose.connection.readyState === 1) {
+      user = await userRepository.findById(decoded.id).catch(() => null);
+    } else {
+      storeUserRef = db.getState().users.find((u) => u.id === decoded.id) || null;
+      if (storeUserRef) {
+        user = {
+          _id: storeUserRef.id,
+          id: storeUserRef.id,
+          name: storeUserRef.name,
+          email: storeUserRef.email,
+          username: storeUserRef.username,
+          role: (storeUserRef.role || '').toUpperCase() === 'STAFF' ? 'STAFF' : 'ADMIN',
+          status: storeUserRef.active ? 'ACTIVE' : 'INACTIVE',
+          tokenVersion: storeUserRef.tokenVersion || 0,
+          refreshVersion: storeUserRef.refreshVersion || 0,
+        };
+      }
+    }
+
     if (!user || user.status === 'INACTIVE') {
       throw new AppError('User account not found or has been deactivated.', 401);
     }
 
-    // Check for revoked/reused token via tokenVersion
-    if ((user.tokenVersion || 0) !== (decoded.tokenVersion || 0)) {
+    // Check for revoked or already-rotated refresh token
+    if (
+      (user.tokenVersion || 0) !== (decoded.tokenVersion || 0) ||
+      (user.refreshVersion || 0) !== (decoded.refreshVersion ?? 0)
+    ) {
       throw new AppError('Refresh token has been revoked. Please sign in again.', 401);
+    }
+
+    // Rotate refreshVersion so replaying this refresh token fails immediately
+    if (mongoose.connection.readyState === 1) {
+      user =
+        (await User.findByIdAndUpdate(
+          user._id,
+          { $inc: { refreshVersion: 1 } },
+          { new: true }
+        ).catch(() => null)) || user;
+    } else if (storeUserRef) {
+      storeUserRef.refreshVersion = (storeUserRef.refreshVersion || 0) + 1;
+      user.refreshVersion = storeUserRef.refreshVersion;
     }
 
     // Generate rotated tokens
     const tokens = this.generateTokenPair(user);
-    db.logAudit('TOKEN_REFRESH', user.email, 'Tokens refreshed with rotation', ip);
+    db.logAudit('TOKEN_REFRESH', user.email, 'Tokens refreshed with single-use rotation', ip);
 
     return {
       success: true,
@@ -337,65 +450,81 @@ export const authService = {
   },
 
   /**
-   * Resend OTP
+   * Resend OTP (requires a valid active otpSessionId + 60s cooldown & max 3 resends; zero user enumeration)
    */
-  async resendOtp(email: string, ip = 'unknown') {
-    if (!email) {
-      throw new AppError('Email address is required.', 400);
+  async resendOtp(identifier: string, ip = 'unknown', otpSessionId?: string) {
+    const cleanInput = String(identifier || '').trim().toLowerCase();
+    const sessionToken = String(otpSessionId || (!cleanInput.includes('@') ? identifier : '') || '').trim();
+    if (!sessionToken) {
+      throw new AppError('Invalid or expired OTP session. Please sign in again.', 400);
     }
 
-    const cleanEmail = email.trim().toLowerCase();
-    const user = await userRepository.findByEmail(cleanEmail);
+    const resolvedEmail = await otpService.resolveEmailBySessionId(sessionToken);
+    if (!resolvedEmail) {
+      throw new AppError('Invalid or expired OTP session. Please sign in again.', 400);
+    }
 
-    const userId = user ? String(user._id) : 'guest';
-    const userName = user ? user.name : 'Staff Member';
+    const cleanEmail = resolvedEmail.toLowerCase().trim();
+    let user: any = null;
+    if (mongoose.connection.readyState === 1) {
+      user = await userRepository.findByUsernameOrEmail(cleanEmail).catch(() => null);
+    } else {
+      const storeUser = db.getState().users.find((u) => u.email.toLowerCase() === cleanEmail);
+      if (storeUser && storeUser.active) {
+        user = { _id: storeUser.id, email: storeUser.email, name: storeUser.name, status: 'ACTIVE' };
+      }
+    }
 
-    const otpResult = await otpService.generateAndSendOtp(userId, cleanEmail, 'LOGIN_2FA', userName);
+    if (!user || user.status === 'INACTIVE') {
+      throw new AppError('Invalid or expired OTP session. Please sign in again.', 400);
+    }
+
+    const hasActiveSession = await otpService.hasActiveLoginSession(cleanEmail, sessionToken, true);
+    if (!hasActiveSession) {
+      throw new AppError('Invalid or expired OTP session. Please sign in again.', 400);
+    }
+
+    const now = Date.now();
+    cleanupResendTracker(now);
+    const resendState = otpResendTracker.get(cleanEmail) || { count: 0, lastResentAt: 0 };
+    if (resendState.lastResentAt && now - resendState.lastResentAt < 60 * 1000) {
+      const waitSec = Math.ceil((60 * 1000 - (now - resendState.lastResentAt)) / 1000);
+      throw new AppError(`Please wait ${waitSec} seconds before requesting another OTP.`, 429);
+    }
+    if (resendState.count >= 3 && now - resendState.lastResentAt < 15 * 60 * 1000) {
+      throw new AppError('Maximum OTP resend limit reached. Please start a fresh login.', 429);
+    }
+
+    const otpResult = await otpService.generateAndSendOtp(String(user._id), cleanEmail, 'LOGIN_2FA', user.name);
+    otpResendTracker.set(cleanEmail, {
+      count: now - resendState.lastResentAt > 15 * 60 * 1000 ? 1 : resendState.count + 1,
+      lastResentAt: now,
+    });
 
     db.logAudit('OTP_RESENT', cleanEmail, `OTP resent to ${maskEmail(cleanEmail)}`, ip);
 
     return {
       success: true,
+      otpSessionId: otpResult.otpSessionId,
+      maskedEmail: otpResult.maskedEmail,
       message: `A new verification code has been dispatched to ${otpResult.maskedEmail}.`,
       expiresInSeconds: otpResult.expiresInSeconds,
-      devOtp: otpResult.devOtp,
     };
   },
 
   /**
-   * Step 1 of Password Recovery: Send OTP to email
+   * Step 1 of Password Recovery: Disabled on public email; password recovery requires Admin or Login OTP flow
    */
   async forgotPassword(emailOrUsername: string, ip = 'unknown') {
     if (!emailOrUsername) {
       throw new AppError('Email address is required.', 400);
     }
 
-    const cleanInput = emailOrUsername.trim().toLowerCase();
-    const user = await userRepository.findByUsernameOrEmail(cleanInput);
-
-    if (!user || user.status === 'INACTIVE') {
-      // Do not reveal account existence for security
-      return {
-        success: true,
-        message: 'If an active account exists with that email address, a password reset code has been dispatched.',
-      };
-    }
-
-    const otpResult = await otpService.generateAndSendOtp(
-      String(user._id),
-      user.email,
-      'FORGOT_PASSWORD',
-      user.name
-    );
-
-    db.logAudit('FORGOT_PASSWORD_REQUEST', user.email, `Password reset OTP dispatched to ${maskEmail(user.email)}`, ip);
+    db.logAudit('FORGOT_PASSWORD_REQUEST', emailOrUsername.trim().toLowerCase(), 'Password reset requested (email restricted to login OTP & customer food orders)', ip);
 
     return {
       success: true,
-      email: user.email,
-      maskedEmail: otpResult.maskedEmail,
-      message: `A password reset code has been dispatched to ${otpResult.maskedEmail}.`,
-      devOtp: otpResult.devOtp,
+      message: 'Please contact an active Administrator to reset your password, or sign in via Login OTP verification.',
     };
   },
 
@@ -585,6 +714,15 @@ export const authService = {
     }
 
     await user.save();
+
+    db.updateState((s) => {
+      const target = s.users.find((u) => u.id === id);
+      if (target) {
+        if (updateData.name) target.name = user.name;
+        if (updateData.email) target.email = user.email;
+      }
+    });
+
     db.logAudit('USER_UPDATED', actorUser.email, `Updated user details for ${user.email}`);
 
     return sanitizeUser(user);
@@ -754,12 +892,22 @@ export const authService = {
   },
 
   /**
-   * Dedicated Superadmin Creation Endpoint Handler
-   * Accepts strictly: { name, email, password }
-   * Creates or updates a Superadmin account directly in MongoDB Atlas and local store.
+   * Dedicated Superadmin Bootstrap Endpoint Handler
+   * Locked down: Requires configured ADMIN_SETUP_SECRET AND only runs when zero active Admins exist.
+   * Never overwrites existing accounts.
    */
-  async createSuperAdmin(data: { name: string; email: string; password: string }) {
-    const { name, email, password } = data;
+  async createSuperAdmin(data: { name: string; email: string; password: string; setupSecret?: string }) {
+    const { name, email, password, setupSecret } = data;
+
+    if (!ADMIN_SETUP_SECRET) {
+      throw new AppError('Superadmin setup endpoint is disabled (ADMIN_SETUP_SECRET not configured).', 403);
+    }
+
+    const providedBuf = Buffer.from(String(setupSecret || ''), 'utf8');
+    const expectedBuf = Buffer.from(ADMIN_SETUP_SECRET, 'utf8');
+    if (providedBuf.length === 0 || providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
+      throw new AppError('Forbidden: Invalid or missing setup secret.', 403);
+    }
 
     if (!name || !email || !password) {
       throw new AppError('Name, email, and password are required to create a Superadmin.', 400);
@@ -769,34 +917,42 @@ export const authService = {
       throw new AppError('Password must be at least 8 characters long.', 400);
     }
 
+    const isMongoActive = mongoose.connection.readyState === 1;
     const cleanEmail = email.toLowerCase().trim();
+
+    if (isMongoActive) {
+      const activeAdminCount = await userRepository.countActiveSuperadmins();
+      if (activeAdminCount > 0) {
+        throw new AppError('Forbidden: An active Admin account already exists. Use authenticated user management instead.', 403);
+      }
+
+      const existing = await userRepository.findByEmail(cleanEmail);
+      if (existing) {
+        throw new AppError('A user with that email address already exists.', 409);
+      }
+    } else {
+      const activeMemAdmins = db.getState().users.filter(
+        (u) => u.active && (u.role || '').toUpperCase() !== 'STAFF'
+      );
+      if (activeMemAdmins.length > 0) {
+        throw new AppError('Forbidden: An active Admin account already exists.', 403);
+      }
+    }
+
     const saltRounds = Number(BCRYPT_SALT_ROUNDS) || 12;
     const hashedPassword = await bcrypt.hash(password, saltRounds);
 
-    const isMongoActive = mongoose.connection.readyState === 1;
     let user: any;
-
     if (isMongoActive) {
-      user = await userRepository.findByEmail(cleanEmail);
-
-      if (user) {
-        user.name = name.trim();
-        user.passwordHash = hashedPassword;
-        user.role = 'ADMIN';
-        user.status = 'ACTIVE';
-        user.tokenVersion = (user.tokenVersion || 0) + 1;
-        await user.save();
-      } else {
-        user = await userRepository.createUser({
-          name: name.trim(),
-          email: cleanEmail,
-          username: cleanEmail.split('@')[0],
-          passwordHash: hashedPassword,
-          role: 'ADMIN',
-          status: 'ACTIVE',
-          tokenVersion: 0,
-        });
-      }
+      user = await userRepository.createUser({
+        name: name.trim(),
+        email: cleanEmail,
+        username: cleanEmail.split('@')[0],
+        passwordHash: hashedPassword,
+        role: 'ADMIN',
+        status: 'ACTIVE',
+        tokenVersion: 0,
+      });
     } else {
       user = {
         _id: 'usr_' + Date.now(),
@@ -813,31 +969,23 @@ export const authService = {
 
     // Sync in-memory store
     db.updateState((s) => {
-      const idx = s.users.findIndex((u) => u.email.toLowerCase() === cleanEmail);
-      if (idx !== -1) {
-        s.users[idx].name = name.trim();
-        s.users[idx].passwordHash = hashedPassword;
-        s.users[idx].role = 'admin';
-        s.users[idx].active = true;
-      } else {
-        s.users.push({
-          id: String(user?._id),
-          name: user!.name,
-          email: cleanEmail,
-          username: cleanEmail.split('@')[0],
-          passwordHash: hashedPassword,
-          role: 'admin',
-          active: true,
-          tokenVersion: 0,
-          createdAt: new Date().toISOString(),
-        });
-      }
+      s.users.push({
+        id: String(user?._id),
+        name: user!.name,
+        email: cleanEmail,
+        username: cleanEmail.split('@')[0],
+        passwordHash: hashedPassword,
+        role: 'admin',
+        active: true,
+        tokenVersion: 0,
+        createdAt: new Date().toISOString(),
+      });
     });
 
     db.logAudit(
       'SUPERADMIN_CREATED',
       cleanEmail,
-      `Superadmin account created/updated for '${cleanEmail}'`
+      `Initial Superadmin account created for '${cleanEmail}'`
     );
 
     return sanitizeUser(user);

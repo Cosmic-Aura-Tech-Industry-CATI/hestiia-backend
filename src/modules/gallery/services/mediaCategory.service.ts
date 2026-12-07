@@ -15,6 +15,8 @@ export const INITIAL_SECTIONS: Array<Omit<IGallerySection, 'id'>> = [
   { name: 'General Gallery', slug: 'general', description: 'General restaurant highlights and signature dining moments', displayOrder: 7, isActive: true, isPublic: true },
 ];
 
+let mongoSectionsSeeded = false;
+
 export const mediaCategoryService = {
   /**
    * Helper: Ensure default seed sections exist
@@ -33,19 +35,23 @@ export const mediaCategoryService = {
       db.updateState((s: any) => {
         s.gallerySections = seeded;
       });
+    }
 
-      if (mongoose.connection.readyState === 1) {
-        try {
-          for (const s of seeded) {
+    if (mongoose.connection.readyState === 1 && !mongoSectionsSeeded) {
+      try {
+        const count = await GallerySection.countDocuments();
+        if (count === 0) {
+          for (const sec of INITIAL_SECTIONS) {
             await GallerySection.findOneAndUpdate(
-              { slug: s.slug },
-              { $setOnInsert: s },
+              { slug: sec.slug },
+              { $setOnInsert: sec },
               { upsert: true }
             );
           }
-        } catch {
-          // ignore
         }
+        mongoSectionsSeeded = true;
+      } catch {
+        // ignore transient error
       }
     }
   },
@@ -61,21 +67,19 @@ export const mediaCategoryService = {
         const docs = await GallerySection.find({ isActive: true, isPublic: true })
           .sort({ displayOrder: 1, createdAt: 1 })
           .lean();
-        if (docs && docs.length > 0) {
-          return docs.map((d: any) => ({
-            id: String(d._id),
-            name: d.name,
-            description: d.description,
-            slug: d.slug,
-            displayOrder: d.displayOrder ?? 0,
-            isActive: d.isActive,
-            isPublic: d.isPublic,
-            createdAt: d.createdAt,
-            updatedAt: d.updatedAt,
-          }));
-        }
+        return (docs || []).map((d: any) => ({
+          id: String(d._id),
+          name: d.name,
+          description: d.description,
+          slug: d.slug,
+          displayOrder: d.displayOrder ?? 0,
+          isActive: d.isActive,
+          isPublic: d.isPublic,
+          createdAt: d.createdAt,
+          updatedAt: d.updatedAt,
+        }));
       } catch {
-        // fallback
+        // fallback only if Mongo query fails
       }
     }
 
@@ -97,21 +101,19 @@ export const mediaCategoryService = {
         const docs = await GallerySection.find()
           .sort({ displayOrder: 1, createdAt: 1 })
           .lean();
-        if (docs && docs.length > 0) {
-          return docs.map((d: any) => ({
-            id: String(d._id),
-            name: d.name,
-            description: d.description,
-            slug: d.slug,
-            displayOrder: d.displayOrder ?? 0,
-            isActive: d.isActive,
-            isPublic: d.isPublic,
-            createdAt: d.createdAt,
-            updatedAt: d.updatedAt,
-          }));
-        }
+        return (docs || []).map((d: any) => ({
+          id: String(d._id),
+          name: d.name,
+          description: d.description,
+          slug: d.slug,
+          displayOrder: d.displayOrder ?? 0,
+          isActive: d.isActive,
+          isPublic: d.isPublic,
+          createdAt: d.createdAt,
+          updatedAt: d.updatedAt,
+        }));
       } catch {
-        // fallback
+        // fallback only if Mongo query fails
       }
     }
 
@@ -127,25 +129,25 @@ export const mediaCategoryService = {
 
     if (mongoose.connection.readyState === 1) {
       try {
-        const query: any = mongoose.isValidObjectId(idOrSlug)
-          ? { _id: idOrSlug }
-          : { $or: [{ slug: idOrSlug.toLowerCase() }, { _id: idOrSlug }] };
+        const cleanKey = String(idOrSlug || '').trim();
+        const query: any = mongoose.isValidObjectId(cleanKey)
+          ? { $or: [{ _id: cleanKey }, { slug: cleanKey.toLowerCase() }] }
+          : { slug: cleanKey.toLowerCase() };
         const doc = await GallerySection.findOne(query).lean();
-        if (doc) {
-          return {
-            id: String(doc._id),
-            name: doc.name,
-            description: doc.description,
-            slug: doc.slug,
-            displayOrder: doc.displayOrder,
-            isActive: doc.isActive,
-            isPublic: doc.isPublic,
-            createdAt: doc.createdAt,
-            updatedAt: doc.updatedAt,
-          };
-        }
+        if (!doc) return null;
+        return {
+          id: String(doc._id),
+          name: doc.name,
+          description: doc.description,
+          slug: doc.slug,
+          displayOrder: doc.displayOrder,
+          isActive: doc.isActive,
+          isPublic: doc.isPublic,
+          createdAt: doc.createdAt,
+          updatedAt: doc.updatedAt,
+        };
       } catch {
-        // fallback
+        // fallback only if Mongo query fails
       }
     }
 

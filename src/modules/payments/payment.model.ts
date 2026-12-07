@@ -7,12 +7,10 @@ export interface IPaymentDocument extends mongoose.Document {
   orderNumber: string;
   amount: number;
   amountInPaise?: number;
-  paymentMethod: 'online' | 'cod' | 'upi';
+  paymentMethod: 'upi' | 'qr' | 'cod';
   paymentStatus: 'pending' | 'authorized' | 'paid' | 'failed' | 'refunded' | 'awaiting_verification';
   transactionDate: Date;
-  gatewayOrderId?: string;
-  gatewayTransactionReference?: string;
-  gatewaySignature?: string;
+  qrUri?: string;
   upiUtr?: string;
   upiSubmittedAt?: Date;
   upiVerifiedAt?: Date;
@@ -45,7 +43,6 @@ const paymentSchema = new Schema<IPaymentDocument>(
     orderNumber: {
       type: String,
       required: true,
-      index: true,
     },
     amount: {
       type: Number,
@@ -57,31 +54,21 @@ const paymentSchema = new Schema<IPaymentDocument>(
     },
     paymentMethod: {
       type: String,
-      enum: ['online', 'cod', 'upi'],
+      enum: ['upi', 'qr', 'cod'],
       required: true,
-      default: 'cod',
+      default: 'upi',
     },
     paymentStatus: {
       type: String,
       enum: ['pending', 'authorized', 'paid', 'failed', 'refunded', 'awaiting_verification'],
       required: true,
       default: 'pending',
-      index: true,
     },
     transactionDate: {
       type: Date,
       default: Date.now,
-      index: true,
     },
-    gatewayOrderId: {
-      type: String,
-      sparse: true,
-    },
-    gatewayTransactionReference: {
-      type: String,
-      sparse: true,
-    },
-    gatewaySignature: {
+    qrUri: {
       type: String,
     },
     upiUtr: {

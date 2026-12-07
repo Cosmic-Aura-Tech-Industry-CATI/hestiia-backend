@@ -21,6 +21,8 @@ build/
 # Uploads / user generated media
 public/uploads/*
 !public/uploads/.gitkeep
+private/quarantine_uploads/*
+!private/quarantine_uploads/.gitkeep
 ecosystem.config.cjs
 
 # System files

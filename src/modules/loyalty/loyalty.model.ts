@@ -21,7 +21,6 @@ const loyaltyAccountSchema = new Schema<ILoyaltyAccountDocument>(
       required: [true, 'Customer phone number is required'],
       unique: true,
       trim: true,
-      index: true,
     },
     customerName: {
       type: String,
@@ -88,6 +87,7 @@ const loyaltyAccountSchema = new Schema<ILoyaltyAccountDocument>(
 // High-performance compound indexes for loyalty lookups
 loyaltyAccountSchema.index({ tier: 1, currentPoints: -1 });
 loyaltyAccountSchema.index({ referralCode: 1 }, { sparse: true });
+loyaltyAccountSchema.index({ customerId: 1 }, { sparse: true });
 
 // 2. Loyalty Transactions Ledger Schema
 const loyaltyTransactionSchema = new Schema<ILoyaltyTransactionDocument>(
@@ -101,7 +101,6 @@ const loyaltyTransactionSchema = new Schema<ILoyaltyTransactionDocument>(
       type: String,
       required: true,
       trim: true,
-      index: true,
     },
     orderNumber: {
       type: String,

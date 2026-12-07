@@ -1,7 +1,11 @@
-import { db } from '../../../shared/config/db.js';
 import { analyticsRepository } from '../repositories/analytics.repository.js';
 import { CustomerAnalytics, DateFilterQuery } from '../types/analytics.types.js';
 import { parseDateFilter } from '../utils/date-filter.util.js';
+
+function toIsoString(val: Date | string | undefined): string {
+  if (!val) return new Date().toISOString();
+  return val instanceof Date ? val.toISOString() : new Date(val).toISOString();
+}
 
 export const analyticsCustomersService = {
   /**
@@ -10,44 +14,14 @@ export const analyticsCustomersService = {
   async getCustomerAnalytics(query: DateFilterQuery): Promise<{ dateRange: any; customers: CustomerAnalytics }> {
     const dateRange = parseDateFilter(query);
 
-    // 1. Fetch period orders
-    const periodOrders = await analyticsRepository.getOrdersInRange({
-      startDateIso: dateRange.startDateIso,
-      endDateIso: dateRange.endDateIso,
-    });
-
-    // 2. Fetch all lifetime non-cancelled orders to accurately determine new vs returning
-    const allOrders = db.getState().orders || [];
-    const lifetimeCustomerHistory = new Map<
-      string,
-      { firstOrderDate: string; totalLifetimeOrders: number; totalLifetimeSpendPaise: number; name: string }
-    >();
-
-    allOrders.forEach((o) => {
-      if (o.orderStatus !== 'cancelled' && o.customerPhone) {
-        const phone = o.customerPhone.trim();
-        const grandPaise = o.grandTotalInPaise ?? Math.round(o.grandTotal * 100);
-        const existing = lifetimeCustomerHistory.get(phone);
-
-        if (!existing) {
-          lifetimeCustomerHistory.set(phone, {
-            firstOrderDate: o.createdAt,
-            totalLifetimeOrders: 1,
-            totalLifetimeSpendPaise: grandPaise,
-            name: o.customerName || 'Customer',
-          });
-        } else {
-          existing.totalLifetimeOrders += 1;
-          existing.totalLifetimeSpendPaise += grandPaise;
-          if (o.createdAt < existing.firstOrderDate) {
-            existing.firstOrderDate = o.createdAt;
-          }
-          if (o.customerName && existing.name === 'Customer') {
-            existing.name = o.customerName;
-          }
-        }
-      }
-    });
+    // 1. Fetch period orders & server-side lifetime customer summary from MongoDB Atlas
+    const [periodOrders, lifetimeCustomerHistory] = await Promise.all([
+      analyticsRepository.getOrdersInRange({
+        startDateIso: dateRange.startDateIso,
+        endDateIso: dateRange.endDateIso,
+      }),
+      analyticsRepository.getLifetimeCustomerStats(),
+    ]);
 
     // 3. Process period customers
     const periodCustomerSpend = new Map<
@@ -58,19 +32,20 @@ export const analyticsCustomersService = {
     periodOrders.forEach((o) => {
       if (o.orderStatus !== 'cancelled' && o.customerPhone) {
         const phone = o.customerPhone.trim();
-        const grandPaise = o.grandTotalInPaise ?? Math.round(o.grandTotal * 100);
+        const grandPaise = o.grandTotalInPaise ?? Math.round((o.grandTotal || 0) * 100);
+        const createdIso = toIsoString(o.createdAt);
         const current = periodCustomerSpend.get(phone) || {
           phone,
           name: o.customerName || 'Customer',
           periodOrders: 0,
           periodSpendPaise: 0,
-          lastOrderDate: o.createdAt,
+          lastOrderDate: createdIso,
         };
 
         current.periodOrders += 1;
         current.periodSpendPaise += grandPaise;
-        if (o.createdAt > current.lastOrderDate) {
-          current.lastOrderDate = o.createdAt;
+        if (createdIso > current.lastOrderDate) {
+          current.lastOrderDate = createdIso;
         }
         periodCustomerSpend.set(phone, current);
       }

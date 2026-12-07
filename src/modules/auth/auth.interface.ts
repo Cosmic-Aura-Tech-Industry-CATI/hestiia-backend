@@ -9,7 +9,6 @@ export interface IAdminUser {
   username?: string;
   role: UserRole;
   status: UserStatus;
-  tokenVersion?: number;
   lastLogin?: string | Date;
   createdAt?: string | Date;
   updatedAt?: string | Date;
@@ -23,11 +22,10 @@ export interface AuthTokens {
 export interface LoginResponse {
   success: boolean;
   requireOtp: boolean;
-  email: string;
+  otpSessionId: string;
   maskedEmail: string;
   expiresInSeconds: number;
   message: string;
-  devOtp?: string;
 }
 
 export interface VerifyOtpResponse {

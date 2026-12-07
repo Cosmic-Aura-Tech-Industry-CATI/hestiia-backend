@@ -1,9 +1,11 @@
 import mongoose from 'mongoose';
+import crypto from 'crypto';
 import { StaffMember, StaffShift } from './staff.model.js';
 import { ordersService } from '../orders/orders.service.js';
 import { tablesService } from '../tables/tables.service.js';
 import { db } from '../../shared/config/store.js';
 import { AppError } from '../../shared/utils/appError.js';
+import { escapeRegex } from '../../shared/utils/index.js';
 import { logger } from '../../config/logger.js';
 import type {
   IStaffMember,
@@ -103,11 +105,14 @@ const INITIAL_STAFF_MEMBERS: IStaffMember[] = [
 let inMemoryStaff: IStaffMember[] = [...INITIAL_STAFF_MEMBERS];
 let inMemoryShifts: IStaffShift[] = [];
 
+let staffSeeded = false;
+
 export const staffService = {
   /**
    * Auto-seed staff members in Atlas if collection is empty
    */
   async ensureSeedData() {
+    if (staffSeeded) return;
     if (mongoose.connection.readyState === 1) {
       try {
         const count = await StaffMember.countDocuments();
@@ -115,6 +120,7 @@ export const staffService = {
           await StaffMember.insertMany(INITIAL_STAFF_MEMBERS);
           logger.info('[StaffService] Seeded default staff members into MongoDB Atlas');
         }
+        staffSeeded = true;
       } catch (err) {
         logger.warn('[StaffService] Failed to auto-seed staff members:', err);
       }
@@ -144,7 +150,7 @@ export const staffService = {
         if (branchId) filter.branchId = branchId;
 
         if (search) {
-          const regex = new RegExp(search.trim(), 'i');
+          const regex = new RegExp(escapeRegex(search.trim()), 'i');
           filter.$or = [{ name: regex }, { email: regex }, { phone: regex }, { employeeId: regex }];
         }
 
@@ -205,7 +211,7 @@ export const staffService = {
 
     const employeeId =
       dto.employeeId?.toUpperCase() ||
-      `HST-EMP-${Math.floor(100 + Math.random() * 900)}`;
+      `HST-EMP-${crypto.randomInt(100, 1000)}`;
 
     const newStaff: IStaffMember = {
       employeeId,
@@ -248,20 +254,45 @@ export const staffService = {
   async updateStaffMember(id: string, dto: UpdateStaffMemberDTO, actor = 'Superadmin') {
     if (!id) throw new AppError('Staff ID is required', 400);
 
-    const updateFields: any = { ...dto };
-    if (updateFields.email) updateFields.email = updateFields.email.trim().toLowerCase();
-    if (updateFields.hourlyRate !== undefined) updateFields.hourlyRate = Number(updateFields.hourlyRate);
+    const allowedKeys: (keyof UpdateStaffMemberDTO)[] = [
+      'name',
+      'email',
+      'phone',
+      'role',
+      'department',
+      'branchId',
+      'status',
+      'emergencyContact',
+      'hourlyRate',
+      'notes',
+    ];
+    const updateFields: any = {};
+    for (const key of allowedKeys) {
+      if ((dto as any)[key] !== undefined) {
+        updateFields[key] = (dto as any)[key];
+      }
+    }
+    if (updateFields.email) updateFields.email = String(updateFields.email).trim().toLowerCase();
+    if (updateFields.hourlyRate !== undefined) {
+      const rate = Number(updateFields.hourlyRate);
+      if (isNaN(rate) || rate < 0) throw new AppError('Hourly rate must be non-negative', 400);
+      updateFields.hourlyRate = rate;
+    }
 
     let updated: any = null;
     if (mongoose.connection.readyState === 1) {
       try {
         if (mongoose.Types.ObjectId.isValid(id)) {
-          updated = await StaffMember.findByIdAndUpdate(id, { $set: updateFields }, { new: true }).lean();
+          updated = await StaffMember.findByIdAndUpdate(
+            id,
+            { $set: updateFields },
+            { new: true, runValidators: true }
+          ).lean();
         } else {
           updated = await StaffMember.findOneAndUpdate(
             { employeeId: id.toUpperCase() },
             { $set: updateFields },
-            { new: true }
+            { new: true, runValidators: true }
           ).lean();
         }
         if (updated) {
@@ -289,17 +320,33 @@ export const staffService = {
   // 2. Staff Shifts & Clock-In / Clock-Out
   // -------------------------------------------------------------
 
-  async clockIn(dto: ClockInDTO, actor = 'Staff') {
+  async clockIn(dto: ClockInDTO, actor = 'Staff', currentUser?: any) {
+    const role = String(currentUser?.role || '').toUpperCase();
+    const isAdminOrManager = ['ADMIN', 'SUPERADMIN', 'MANAGER'].includes(role);
     let staffMember: any = null;
+
     if (dto.staffId) {
-      staffMember = await this.getStaffMemberById(dto.staffId);
+      const candidate = await this.getStaffMemberById(dto.staffId);
+      if (
+        !isAdminOrManager &&
+        currentUser?.email &&
+        candidate.email &&
+        candidate.email.toLowerCase() !== String(currentUser.email).toLowerCase()
+      ) {
+        throw new AppError('You are only permitted to clock in for your own staff profile.', 403);
+      }
+      staffMember = candidate;
     } else {
       const staffList = await this.getStaffMembers();
-      staffMember = staffList.find((s) => s.name.toLowerCase() === actor.toLowerCase()) || staffList[0];
+      const userEmail = currentUser?.email ? String(currentUser.email).toLowerCase() : '';
+      staffMember =
+        (userEmail ? staffList.find((s) => s.email?.toLowerCase() === userEmail) : undefined) ||
+        staffList.find((s) => s.name.toLowerCase() === actor.toLowerCase()) ||
+        null;
     }
 
     if (!staffMember) {
-      throw new AppError('Staff member profile not found for clock in', 404);
+      throw new AppError('Matching staff member profile not found for clock in.', 404);
     }
 
     // Check if staff member already has an active shift
@@ -311,8 +358,9 @@ export const staffService = {
       );
     }
 
-    const shiftNumber = `HST-SH-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${Math.floor(
-      1000 + Math.random() * 9000
+    const shiftNumber = `HST-SH-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${crypto.randomInt(
+      1000,
+      10000
     )}`;
 
     const newShift: IStaffShift = {
@@ -347,7 +395,9 @@ export const staffService = {
     return created;
   },
 
-  async clockOut(shiftId?: string, dto: ClockOutDTO = {}, actor = 'Staff') {
+  async clockOut(shiftId?: string, dto: ClockOutDTO = {}, actor = 'Staff', currentUser?: any) {
+    const role = String(currentUser?.role || '').toUpperCase();
+    const isAdminOrManager = ['ADMIN', 'SUPERADMIN', 'MANAGER'].includes(role);
     let targetShift: any = null;
 
     if (shiftId) {
@@ -358,13 +408,41 @@ export const staffService = {
         targetShift = inMemoryShifts.find((s) => s.id === shiftId || s.shiftNumber === shiftId);
       }
     } else {
-      // Find latest active shift for actor
+      // Find latest active shift strictly matching current user (never arbitrary another staff shift)
       const activeShifts = await this.getActiveShifts();
-      targetShift = activeShifts.find((s) => s.staffName.toLowerCase() === actor.toLowerCase()) || activeShifts[0];
+      const userEmail = currentUser?.email ? String(currentUser.email).toLowerCase() : '';
+      let matchedStaff: any = null;
+      if (userEmail) {
+        const members = await this.getStaffMembers();
+        matchedStaff = members.find((m) => m.email?.toLowerCase() === userEmail) || null;
+      }
+      targetShift =
+        (matchedStaff
+          ? activeShifts.find((s) => s.staffId === (matchedStaff.id || matchedStaff.employeeId))
+          : undefined) ||
+        activeShifts.find((s) => s.staffName.toLowerCase() === actor.toLowerCase()) ||
+        null;
+      if (targetShift && mongoose.connection.readyState === 1 && mongoose.Types.ObjectId.isValid(targetShift.id)) {
+        targetShift = await StaffShift.findById(targetShift.id);
+      }
     }
 
     if (!targetShift) {
-      throw new AppError('No active shift found to clock out from', 404);
+      throw new AppError('No active shift found for this staff member to clock out from', 404);
+    }
+
+    if (!isAdminOrManager && currentUser) {
+      const sameName = targetShift.staffName?.toLowerCase() === actor.toLowerCase();
+      let sameEmail = false;
+      if (currentUser.email && targetShift.staffId) {
+        try {
+          const staffObj = await this.getStaffMemberById(targetShift.staffId);
+          sameEmail = staffObj.email?.toLowerCase() === String(currentUser.email).toLowerCase();
+        } catch {}
+      }
+      if (!sameName && !sameEmail) {
+        throw new AppError('You are only permitted to clock out of your own shift.', 403);
+      }
     }
 
     if (targetShift.status === 'completed') {
@@ -373,7 +451,12 @@ export const staffService = {
 
     const endTime = new Date();
     const startTime = new Date(targetShift.startTime);
-    const breakMinutes = dto.breakDurationMinutes !== undefined ? Number(dto.breakDurationMinutes) : targetShift.breakDurationMinutes || 0;
+    const breakMinutesRaw =
+      dto.breakDurationMinutes !== undefined ? Number(dto.breakDurationMinutes) : targetShift.breakDurationMinutes || 0;
+    if (!Number.isFinite(breakMinutesRaw) || breakMinutesRaw < 0) {
+      throw new AppError('Break duration minutes cannot be negative.', 400);
+    }
+    const breakMinutes = breakMinutesRaw;
     const diffMs = endTime.getTime() - startTime.getTime();
     const diffHours = diffMs / (1000 * 60 * 60);
     const totalHours = Math.max(0, Number((diffHours - breakMinutes / 60).toFixed(2)));
@@ -435,6 +518,8 @@ export const staffService = {
     skip?: number;
   } = {}) {
     const { staffId, status, branchId, limit = 50, skip = 0 } = query;
+    const boundedLimit = Math.min(100, Math.max(1, Number(limit) || 50));
+    const boundedSkip = Math.max(0, Number(skip) || 0);
 
     if (mongoose.connection.readyState === 1) {
       try {
@@ -445,8 +530,8 @@ export const staffService = {
 
         const shifts = await StaffShift.find(filter)
           .sort({ startTime: -1 })
-          .skip(Number(skip))
-          .limit(Number(limit))
+          .skip(boundedSkip)
+          .limit(boundedLimit)
           .lean();
 
         const total = await StaffShift.countDocuments(filter);
@@ -465,7 +550,7 @@ export const staffService = {
     });
 
     return {
-      shifts: filtered.slice(skip, skip + limit),
+      shifts: filtered.slice(boundedSkip, boundedSkip + boundedLimit),
       total: filtered.length,
     };
   },

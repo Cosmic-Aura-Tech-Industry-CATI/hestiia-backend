@@ -1,7 +1,18 @@
 import { Request, Response } from 'express';
+import fs from 'fs';
 import { catchAsync } from '../../../shared/utils/index.js';
 import { sendSuccess } from '../../../shared/responses/index.js';
 import { galleryService } from '../services/gallery.service.js';
+
+function pickAdminUploadedFile(req: Request): Express.Multer.File | undefined {
+  if (req.file) return req.file;
+  if (Array.isArray(req.files)) return req.files[0];
+  if (req.files && typeof req.files === 'object') {
+    const map = req.files as Record<string, Express.Multer.File[]>;
+    return map.photo?.[0] || map.image?.[0] || map.file?.[0] || Object.values(map).flat()[0];
+  }
+  return undefined;
+}
 
 export const galleryController = {
   /**
@@ -26,9 +37,16 @@ export const galleryController = {
    */
   uploadOfficialPhoto: catchAsync(async (req: Request, res: Response) => {
     const adminUsername = (req as any).user?.username || (req as any).user?.name || 'admin';
-    const file = req.file || (req.files && (req.files as any)[0]);
-    const photo = await galleryService.uploadOfficialPhoto(file, req.body, adminUsername);
-    sendSuccess(res, { photo }, 201, 'Official photograph uploaded successfully');
+    const file = pickAdminUploadedFile(req);
+    try {
+      const photo = await galleryService.uploadOfficialPhoto(file as any, req.body, adminUsername);
+      sendSuccess(res, { photo }, 201, 'Official photograph uploaded successfully');
+    } catch (err) {
+      if (file?.path && fs.existsSync(file.path)) {
+        try { fs.unlinkSync(file.path); } catch {}
+      }
+      throw err;
+    }
   }),
 
   /**

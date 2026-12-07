@@ -1,4 +1,3 @@
-import { db } from '../../../shared/config/db.js';
 import { analyticsRepository } from '../repositories/analytics.repository.js';
 import { CategorySalesItem, DateFilterQuery, ProductPerformanceAnalytics, ProductPerformanceItem } from '../types/analytics.types.js';
 import { parseDateFilter } from '../utils/date-filter.util.js';
@@ -10,12 +9,13 @@ export const analyticsProductsService = {
   async getProductPerformance(query: DateFilterQuery): Promise<{ dateRange: any; products: ProductPerformanceAnalytics }> {
     const dateRange = parseDateFilter(query);
 
-    const orders = await analyticsRepository.getOrdersInRange({
-      startDateIso: dateRange.startDateIso,
-      endDateIso: dateRange.endDateIso,
-    });
-
-    const menuDishes = db.getState().dishes || [];
+    const [orders, menuDishes] = await Promise.all([
+      analyticsRepository.getOrdersInRange({
+        startDateIso: dateRange.startDateIso,
+        endDateIso: dateRange.endDateIso,
+      }),
+      analyticsRepository.getAllMenuItems(),
+    ]);
     const dishCategoryMap = new Map<string, string>();
     menuDishes.forEach((d) => {
       dishCategoryMap.set(d.id, d.category || 'Uncategorized');

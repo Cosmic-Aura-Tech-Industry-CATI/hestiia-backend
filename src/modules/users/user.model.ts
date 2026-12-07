@@ -51,7 +51,6 @@ const userSchema = new Schema<IUserDocument>(
         return upper === 'STAFF' ? 'STAFF' : 'ADMIN';
       },
       required: true,
-      index: true,
     },
     status: {
       type: String,
@@ -65,6 +64,10 @@ const userSchema = new Schema<IUserDocument>(
       index: true,
     },
     tokenVersion: {
+      type: Number,
+      default: 0,
+    },
+    refreshVersion: {
       type: Number,
       default: 0,
     },
@@ -82,6 +85,8 @@ const userSchema = new Schema<IUserDocument>(
         delete ret.__v;
         delete ret.password;
         delete ret.passwordHash;
+        delete ret.tokenVersion;
+        delete ret.refreshVersion;
         return ret;
       },
     },

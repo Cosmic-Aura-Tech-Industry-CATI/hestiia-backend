@@ -14,10 +14,11 @@ export const getAuditStats = catchAsync(async (_req: AuthenticatedRequest, res: 
 });
 
 export const clearOldLogs = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
-  const days = req.body?.daysToKeep || req.query?.daysToKeep || 90;
-  const result = await auditService.clearOldLogs(Number(days));
+  const rawDays = req.body?.daysToKeep ?? req.query?.daysToKeep ?? 90;
+  const days = Math.floor(Number(rawDays));
+  const result = await auditService.clearOldLogs(days);
   res.status(200).json({
-    message: `Audit logs older than ${days} days purged successfully.`,
     ...result,
+    message: `Audit logs older than ${days} days purged successfully.`,
   });
 });

@@ -2,6 +2,7 @@ import mongoose from 'mongoose';
 import { Table, type ITableDocument } from './table.model.js';
 import { db } from '../../shared/config/store.js';
 import { AppError } from '../../shared/utils/appError.js';
+import { escapeRegex } from '../../shared/utils/index.js';
 import { logger } from '../../config/logger.js';
 import type {
   ITable,
@@ -106,11 +107,14 @@ const DEFAULT_TABLES: ITable[] = [
 
 let inMemoryTables: ITable[] = [...DEFAULT_TABLES];
 
+let tablesSeeded = false;
+
 export const tablesService = {
   /**
    * Auto-seed default dining tables in Atlas if collection is empty
    */
   async ensureSeedData() {
+    if (tablesSeeded) return;
     if (mongoose.connection.readyState === 1) {
       try {
         const count = await Table.countDocuments();
@@ -118,6 +122,7 @@ export const tablesService = {
           await Table.insertMany(DEFAULT_TABLES);
           logger.info('[TablesService] Initialized default tables in MongoDB Atlas');
         }
+        tablesSeeded = true;
       } catch (err) {
         logger.warn('[TablesService] Auto-seed failed:', err);
       }
@@ -149,15 +154,18 @@ export const tablesService = {
         }
 
         if (search) {
-          const regex = new RegExp(search.trim(), 'i');
+          const regex = new RegExp(escapeRegex(search.trim()), 'i');
           filter.$or = [{ tableNumber: regex }, { zone: regex }, { description: regex }];
         }
 
         const tables = await Table.find(filter).sort({ tableNumber: 1 }).lean();
-        return tables.map((t: any) => ({
-          ...t,
-          id: t._id ? t._id.toString() : t.id,
-        }));
+        return tables.map((t: any) => {
+          const { _id, __v: _v, ...rest } = t;
+          return {
+            ...rest,
+            id: _id ? String(_id) : rest.id,
+          };
+        });
       } catch {}
     }
 
@@ -196,7 +204,8 @@ export const tablesService = {
           table = await Table.findOne({ tableNumber: id }).lean();
         }
         if (table) {
-          return { ...table, id: table._id ? table._id.toString() : table.id };
+          const { _id, __v: _v, ...rest } = table;
+          return { ...rest, id: _id ? String(_id) : rest.id };
         }
       } catch {}
     }
@@ -255,8 +264,28 @@ export const tablesService = {
   async updateTable(id: string, updates: UpdateTableDTO, actor = 'Superadmin'): Promise<ITable> {
     if (!id) throw new AppError('Table ID is required', 400);
 
-    const updateFields: any = { ...updates };
-    if (updateFields.capacity !== undefined) updateFields.capacity = Number(updateFields.capacity);
+    const allowedKeys: (keyof UpdateTableDTO)[] = [
+      'tableNumber',
+      'zone',
+      'capacity',
+      'status',
+      'shape',
+      'qrCodeUrl',
+      'branchId',
+      'description',
+      'isActive',
+    ];
+    const updateFields: any = {};
+    for (const key of allowedKeys) {
+      if ((updates as any)[key] !== undefined) {
+        updateFields[key] = (updates as any)[key];
+      }
+    }
+    if (updateFields.capacity !== undefined) {
+      const cap = Number(updateFields.capacity);
+      if (isNaN(cap) || cap < 1) throw new AppError('Capacity must be at least 1', 400);
+      updateFields.capacity = cap;
+    }
     if (updateFields.isActive !== undefined) updateFields.isActive = Boolean(updateFields.isActive);
 
     let updated: any = null;
@@ -269,7 +298,7 @@ export const tablesService = {
         updated = await Table.findOneAndUpdate(
           { $or: queryOr },
           { $set: updateFields },
-          { new: true }
+          { new: true, runValidators: true }
         ).lean();
         if (updated) {
           updated.id = updated._id ? updated._id.toString() : updated.id;

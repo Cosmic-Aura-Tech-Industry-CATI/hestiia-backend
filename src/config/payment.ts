@@ -1,11 +1,10 @@
 import { ENV } from './env.js';
 
 export const paymentConfig = {
-  provider: 'razorpay',
+  provider: 'upi_qr' as const,
   currency: 'INR',
-  keyId: ENV.RAZORPAY_KEY_ID || 'rzp_test_hestiia_mock',
-  keySecret: ENV.RAZORPAY_KEY_SECRET || 'rzp_sec_hestiia_mock',
-  webhookSecret: process.env.RAZORPAY_WEBHOOK_SECRET || 'whsec_hestiia_mock',
+  upiId: ENV.UPI_ID,
+  merchantName: ENV.UPI_MERCHANT_NAME,
 };
 
 export default paymentConfig;

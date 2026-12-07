@@ -1,9 +1,20 @@
 import { Response } from 'express';
+import fs from 'fs';
 import { catchAsync } from '../../shared/utils/catchAsync.js';
 import { AuthenticatedRequest } from '../../shared/middlewares/auth.middleware.js';
 import { AppError } from '../../shared/utils/appError.js';
 import { uploadService } from './upload.service.js';
 import { sendSuccess } from '../../shared/responses/index.js';
+
+function cleanupTempFiles(files: Array<Express.Multer.File | undefined>): void {
+  for (const f of files) {
+    if (f?.path && fs.existsSync(f.path)) {
+      try {
+        fs.unlinkSync(f.path);
+      } catch {}
+    }
+  }
+}
 
 export const uploadImage = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
   if (!req.file) {
@@ -13,30 +24,35 @@ export const uploadImage = catchAsync(async (req: AuthenticatedRequest, res: Res
   const folder = (req.body.folder as string) || (req.query.folder as string) || 'hestiia_restaurant/media';
   const ip = req.ip || req.socket.remoteAddress || 'unknown';
 
-  const result = await uploadService.processAndUpload(req.file, {
-    folder,
-    username: req.user?.username || req.user?.email || 'admin',
-    clientIp: ip,
-  });
+  try {
+    const result = await uploadService.processAndUpload(req.file, {
+      folder,
+      username: req.user?.username || req.user?.email || 'admin',
+      clientIp: ip,
+    });
 
-  // Dual format: maintains 100% backward compatible root properties expected by existing clients
-  res.status(201).json({
-    success: true,
-    url: result.url,
-    filename: result.filename,
-    size: result.size,
-    provider: result.provider,
-    publicId: result.publicId,
-    format: result.format,
-    width: result.width,
-    height: result.height,
-    mimeType: result.mimeType,
-    originalName: result.originalName,
-    message:
-      result.provider === 'cloudinary'
-        ? 'Image processed and uploaded to Cloudinary CDN successfully.'
-        : 'Image uploaded to local storage successfully.',
-  });
+    // Dual format: maintains 100% backward compatible root properties expected by existing clients
+    res.status(201).json({
+      success: true,
+      url: result.url,
+      filename: result.filename,
+      size: result.size,
+      provider: result.provider,
+      publicId: result.publicId,
+      format: result.format,
+      width: result.width,
+      height: result.height,
+      mimeType: result.mimeType,
+      originalName: result.originalName,
+      message:
+        result.provider === 'cloudinary'
+          ? 'Image processed and uploaded to Cloudinary CDN successfully.'
+          : 'Image uploaded to local storage successfully.',
+    });
+  } catch (err) {
+    cleanupTempFiles([req.file]);
+    throw err;
+  }
 });
 
 export const uploadMultiple = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
@@ -48,13 +64,18 @@ export const uploadMultiple = catchAsync(async (req: AuthenticatedRequest, res: 
   const folder = (req.body.folder as string) || (req.query.folder as string) || 'hestiia_restaurant/media';
   const ip = req.ip || req.socket.remoteAddress || 'unknown';
 
-  const result = await uploadService.processMultiple(files, {
-    folder,
-    username: req.user?.username || req.user?.email || 'admin',
-    clientIp: ip,
-  });
+  try {
+    const result = await uploadService.processMultiple(files, {
+      folder,
+      username: req.user?.username || req.user?.email || 'admin',
+      clientIp: ip,
+    });
 
-  sendSuccess(res, result, 201, `Successfully uploaded ${result.count} images.`);
+    sendSuccess(res, result, 201, `Successfully uploaded ${result.count} images.`);
+  } catch (err) {
+    cleanupTempFiles(files);
+    throw err;
+  }
 });
 
 export const deleteUploadedFile = catchAsync(async (req: AuthenticatedRequest, res: Response) => {

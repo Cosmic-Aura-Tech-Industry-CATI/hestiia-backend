@@ -1,8 +1,12 @@
 import mongoose from 'mongoose';
 import { db } from '../../shared/config/store.js';
+import { cache } from '../../config/redis.js';
 import { Setting } from '../settings/setting.model.js';
 import { Order } from '../orders/order.model.js';
 import { AppError } from '../../shared/utils/appError.js';
+import { getIstDateParts, getIstDayBounds } from '../analytics/utils/date-filter.util.js';
+
+const SETTINGS_CACHE_KEY = 'restaurant_settings_doc';
 import type {
   TaxRateConfig,
   TaxCalculationRequest,
@@ -33,16 +37,31 @@ export const taxService = {
   async getConfig(): Promise<TaxRateConfig> {
     if (mongoose.connection.readyState === 1) {
       try {
-        const setting = await Setting.findOne().lean();
-        if (setting && setting.taxRatePercent !== undefined) {
-          const totalTax = Number(setting.taxRatePercent) || 5.0;
-          return {
-            ...currentConfig,
+        let setting = await cache.get(SETTINGS_CACHE_KEY);
+        if (!setting) {
+          setting = await Setting.findOne().lean();
+          if (setting) {
+            await cache.set(SETTINGS_CACHE_KEY, setting, 60);
+          }
+        }
+        if (setting) {
+          const persisted = ((setting as any).taxConfig || {}) as Partial<TaxRateConfig>;
+          const totalTax =
+            persisted.totalTaxPercent !== undefined
+              ? Number(persisted.totalTaxPercent)
+              : setting.taxRatePercent !== undefined
+              ? Number(setting.taxRatePercent)
+              : DEFAULT_TAX_CONFIG.totalTaxPercent;
+          const resolved: TaxRateConfig = {
+            ...DEFAULT_TAX_CONFIG,
+            ...persisted,
             totalTaxPercent: totalTax,
             cgstPercent: Number((totalTax / 2).toFixed(2)),
             sgstPercent: Number((totalTax / 2).toFixed(2)),
             igstPercent: totalTax,
           };
+          currentConfig = resolved;
+          return resolved;
         }
       } catch {}
     }
@@ -63,36 +82,68 @@ export const taxService = {
   },
 
   /**
-   * Update tax configuration (Superadmin only)
+   * Update tax configuration (Superadmin / Admin only; persisted to MongoDB Settings)
    */
-  async updateConfig(updates: Partial<TaxRateConfig>, actor = 'Superadmin'): Promise<TaxRateConfig> {
-    if (updates.totalTaxPercent !== undefined) {
-      const total = Number(updates.totalTaxPercent);
-      if (total < 0 || total > 40) {
-        throw new AppError('Tax rate percent must be between 0% and 40%', 400);
+  async updateConfig(updates: Partial<TaxRateConfig>, actor = 'Admin'): Promise<TaxRateConfig> {
+    const allowedKeys: (keyof TaxRateConfig)[] = [
+      'cgstPercent',
+      'sgstPercent',
+      'igstPercent',
+      'totalTaxPercent',
+      'sacCode',
+      'gstin',
+      'legalName',
+      'tradeName',
+      'stateCode',
+      'stateName',
+    ];
+    const safeUpdates: Partial<TaxRateConfig> = {};
+    for (const key of allowedKeys) {
+      if (updates[key] !== undefined) {
+        (safeUpdates as any)[key] = updates[key];
       }
-      updates.cgstPercent = Number((total / 2).toFixed(2));
-      updates.sgstPercent = Number((total / 2).toFixed(2));
-      updates.igstPercent = total;
-
-      // Sync with settings in DB & store
-      if (mongoose.connection.readyState === 1) {
-        try {
-          await Setting.findOneAndUpdate({}, { $set: { taxRatePercent: total } }, { upsert: true });
-        } catch {}
-      }
-      db.updateState((s) => {
-        s.settings.taxRatePercent = total;
-      });
     }
 
-    currentConfig = {
-      ...currentConfig,
-      ...updates,
+    const current = await this.getConfig();
+
+    if (safeUpdates.totalTaxPercent !== undefined) {
+      const total = Number(safeUpdates.totalTaxPercent);
+      if (isNaN(total) || total < 0 || total > 40) {
+        throw new AppError('Tax rate percent must be between 0% and 40%', 400);
+      }
+      safeUpdates.totalTaxPercent = total;
+      safeUpdates.cgstPercent = Number((total / 2).toFixed(2));
+      safeUpdates.sgstPercent = Number((total / 2).toFixed(2));
+      safeUpdates.igstPercent = total;
+    }
+
+    const merged: TaxRateConfig = {
+      ...current,
+      ...safeUpdates,
     };
 
-    db.logAudit('UPDATE_TAX_CONFIG', actor, `Updated GST tax configuration. Total GST: ${currentConfig.totalTaxPercent}%`);
-    return currentConfig;
+    if (mongoose.connection.readyState === 1) {
+      await Setting.findOneAndUpdate(
+        {},
+        {
+          $set: {
+            taxRatePercent: merged.totalTaxPercent,
+            taxConfig: merged,
+          },
+        },
+        { upsert: true }
+      ).catch(() => {});
+    }
+    await cache.del(SETTINGS_CACHE_KEY);
+
+    db.updateState((s) => {
+      s.settings.taxRatePercent = merged.totalTaxPercent;
+    });
+
+    currentConfig = merged;
+
+    db.logAudit('UPDATE_TAX_CONFIG', actor, `Updated GST tax configuration. Total GST: ${merged.totalTaxPercent}%`);
+    return merged;
   },
 
   /**
@@ -200,30 +251,76 @@ export const taxService = {
   },
 
   /**
-   * Generate official monthly GSTR-3B tax report numbers
+   * Generate official monthly GSTR-3B tax report numbers via MongoDB aggregation
    */
   async getGstr3bSummary(period = 'current_month'): Promise<Gstr3bSummary> {
     const config = await this.getConfig();
 
-    const now = new Date();
-    const currentMonthStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+    const istNow = getIstDateParts(new Date());
+    let targetYear = istNow.year;
+    let targetMonth = istNow.month;
 
-    let paidOrders: any[] = [];
+    const cleanPeriod = String(period || 'current_month').trim();
+    const ymMatch = /^(\d{4})-(\d{2})$/.exec(cleanPeriod);
+    if (ymMatch) {
+      targetYear = parseInt(ymMatch[1], 10);
+      targetMonth = parseInt(ymMatch[2], 10) - 1;
+    } else if (cleanPeriod === 'previous_month' || cleanPeriod === 'last_month') {
+      const prevMonthAnchor = new Date(Date.UTC(istNow.year, istNow.month - 1, 15));
+      targetYear = prevMonthAnchor.getUTCFullYear();
+      targetMonth = prevMonthAnchor.getUTCMonth();
+    }
+
+    const startDate = getIstDayBounds(targetYear, targetMonth, 1).start;
+    const endDate = getIstDayBounds(targetYear, targetMonth + 1, 0).end;
+    const currentMonthStr = `${targetYear}-${String(targetMonth + 1).padStart(2, '0')}`;
+
+    let totalRevenue = 0;
+    let totalTax = 0;
+    let totalDiscounts = 0;
+    let orderCount = 0;
+    let queriedMongo = false;
+
     if (mongoose.connection.readyState === 1) {
       try {
-        paidOrders = await Order.find({ paymentStatus: 'paid' }).lean();
+        const [agg] = await Order.aggregate([
+          {
+            $match: {
+              paymentStatus: 'paid',
+              createdAt: { $gte: startDate, $lte: endDate },
+            },
+          },
+          {
+            $group: {
+              _id: null,
+              totalRevenue: { $sum: { $ifNull: ['$grandTotal', 0] } },
+              totalTax: { $sum: { $ifNull: ['$taxAmount', 0] } },
+              totalDiscounts: { $sum: { $ifNull: ['$discountAmount', 0] } },
+              orderCount: { $sum: 1 },
+            },
+          },
+        ]);
+        totalRevenue = agg?.totalRevenue || 0;
+        totalTax = agg?.totalTax || 0;
+        totalDiscounts = agg?.totalDiscounts || 0;
+        orderCount = agg?.orderCount || 0;
+        queriedMongo = true;
       } catch {}
     }
 
-    if (paidOrders.length === 0) {
-      paidOrders = db.getState().orders.filter((o) => o.paymentStatus === 'paid');
+    if (!queriedMongo) {
+      const paidOrders = db.getState().orders.filter((o) => {
+        if (o.paymentStatus !== 'paid') return false;
+        const d = new Date(o.createdAt);
+        return d >= startDate && d <= endDate;
+      });
+      totalRevenue = paidOrders.reduce((acc, o) => acc + (o.grandTotal || 0), 0);
+      totalTax = paidOrders.reduce((acc, o) => acc + (o.taxAmount || 0), 0);
+      totalDiscounts = paidOrders.reduce((acc, o) => acc + (o.discountAmount || 0), 0);
+      orderCount = paidOrders.length;
     }
 
-    const totalRevenue = paidOrders.reduce((acc, o) => acc + (o.grandTotal || 0), 0);
-    const totalTax = paidOrders.reduce((acc, o) => acc + (o.taxAmount || 0), 0);
-    const totalDiscounts = paidOrders.reduce((acc, o) => acc + (o.discountAmount || 0), 0);
     const taxableSales = Math.max(0, totalRevenue - totalTax);
-
     const taxableSalesPaise = Math.round(taxableSales * 100);
     const totalTaxPaise = Math.round(totalTax * 100);
     const cgstPaise = Math.round(totalTaxPaise / 2);
@@ -244,7 +341,7 @@ export const taxService = {
       totalTaxPayable: totalTaxPaise / 100,
       totalTaxPayablePaise: totalTaxPaise,
       exemptOrDiscounts: totalDiscounts,
-      orderCount: paidOrders.length,
+      orderCount,
       generatedAt: new Date().toISOString(),
     };
   },

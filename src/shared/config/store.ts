@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import bcrypt from 'bcryptjs';
-import { UPLOADS_DIR } from './utils.js';
+import { QUARANTINE_UPLOADS_DIR, UPLOADS_DIR } from './utils.js';
 
 export interface AdminUser {
   id: string;
@@ -70,6 +70,7 @@ export interface Order {
   id: string;
   orderNumber: string;
   idempotencyKey?: string;
+  guestId?: string;
   customerName: string;
   customerPhone: string;
   customerEmail?: string;
@@ -86,7 +87,7 @@ export interface Order {
   discountInPaise?: number;
   grandTotal: number;
   grandTotalInPaise?: number;
-  paymentMethod: 'online' | 'cod' | 'upi';
+  paymentMethod: 'upi' | 'qr' | 'cod';
   paymentStatus: 'pending' | 'authorized' | 'paid' | 'failed' | 'refunded' | 'awaiting_verification';
   orderStatus: 'pending' | 'confirmed' | 'preparing' | 'ready_for_pickup' | 'out_for_delivery' | 'completed' | 'cancelled';
   cancellationReason?: string;
@@ -117,12 +118,10 @@ export interface Payment {
   orderNumber: string;
   amount: number;
   amountInPaise?: number;
-  paymentMethod: 'online' | 'cod' | 'upi';
+  paymentMethod: 'upi' | 'qr' | 'cod';
   paymentStatus: 'pending' | 'authorized' | 'paid' | 'failed' | 'refunded' | 'awaiting_verification';
   transactionDate: string;
-  gatewayOrderId?: string;
-  gatewayTransactionReference?: string;
-  gatewaySignature?: string;
+  qrUri?: string;
   upiUtr?: string;
   upiSubmittedAt?: string;
   upiVerifiedAt?: string;
@@ -298,6 +297,9 @@ class JSONDatabase {
   private ensureDirs() {
     if (!fs.existsSync(UPLOADS_DIR)) {
       fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+    }
+    if (!fs.existsSync(QUARANTINE_UPLOADS_DIR)) {
+      fs.mkdirSync(QUARANTINE_UPLOADS_DIR, { recursive: true });
     }
   }
 

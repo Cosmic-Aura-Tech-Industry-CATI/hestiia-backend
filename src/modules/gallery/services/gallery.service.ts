@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import { db } from '../../../shared/config/db.js';
 import { AppError } from '../../../shared/utils/appError.js';
+import { escapeRegex } from '../../../shared/utils/index.js';
 import { Media } from '../models/media.model.js';
 import { mediaCategoryService } from './mediaCategory.service.js';
 import { storageService } from './storage.service.js';
@@ -26,13 +27,15 @@ export const galleryService = {
     let sectionIdFilter: string | undefined = undefined;
     if (sectionQuery && sectionQuery !== 'all') {
       const section = await mediaCategoryService.findSection(sectionQuery);
-      if (section) {
-        sectionIdFilter = section.id;
+      if (!section) {
+        return { photos: [], total: 0, page, limit };
       }
+      sectionIdFilter = section.id;
     }
 
     let matched: IMedia[] = [];
     let total = 0;
+    let queriedMongo = false;
 
     if (mongoose.connection.readyState === 1) {
       try {
@@ -52,13 +55,17 @@ export const galleryService = {
           .limit(limit)
           .lean();
 
-        matched = docs.map((d: any) => ({ ...d, id: String(d._id) }));
+        matched = docs.map((d: any) => {
+          const { _id, __v: _v, guestId: _gid, ...rest } = d;
+          return { ...rest, id: String(_id) };
+        });
+        queriedMongo = true;
       } catch {
         // fallback
       }
     }
 
-    if (matched.length === 0 && total === 0) {
+    if (!queriedMongo) {
       const state = db.getState() as any;
       let all: IMedia[] = (state.media || []).filter(
         (m: IMedia) =>
@@ -73,7 +80,10 @@ export const galleryService = {
 
       all.sort((a, b) => (a.displayOrder || 0) - (b.displayOrder || 0));
       total = all.length;
-      matched = all.slice((page - 1) * limit, page * limit);
+      matched = all.slice((page - 1) * limit, page * limit).map((m: any) => {
+        const { guestId: _gid, __v: _v, ...rest } = m;
+        return rest;
+      });
     }
 
     // Populate section details and map to safe public format
@@ -105,7 +115,7 @@ export const galleryService = {
     let photo: IMedia | null = null;
 
     if (mongoose.connection.readyState === 1) {
-      try {
+      if (mongoose.Types.ObjectId.isValid(id)) {
         const doc = await Media.findOne({
           _id: id,
           publicationStatus: 'published',
@@ -113,12 +123,8 @@ export const galleryService = {
           visibility: 'public',
         }).lean();
         if (doc) photo = { ...doc, id: String(doc._id) } as any;
-      } catch {
-        // fallback
       }
-    }
-
-    if (!photo) {
+    } else {
       const state = db.getState() as any;
       const all: IMedia[] = state.media || [];
       photo =
@@ -230,20 +236,31 @@ export const galleryService = {
     const mediaSource = query.mediaSource ? String(query.mediaSource).trim().toLowerCase() : '';
     const search = query.search ? String(query.search).trim().toLowerCase() : '';
 
+    let sectionIdFilter: string | undefined = undefined;
+    if (section && section !== 'all') {
+      const resolvedSec = await mediaCategoryService.findSection(section);
+      if (!resolvedSec) {
+        return { photos: [], total: 0, page, limit };
+      }
+      sectionIdFilter = resolvedSec.id;
+    }
+
     let matched: IMedia[] = [];
     let total = 0;
+    let queriedMongo = false;
 
     if (mongoose.connection.readyState === 1) {
       try {
         const filter: any = {};
-        if (section && section !== 'all') filter.sectionId = section;
+        if (sectionIdFilter) filter.sectionId = sectionIdFilter;
         if (status && status !== 'all') filter.publicationStatus = status;
         if (mediaSource && mediaSource !== 'all') filter.mediaSource = mediaSource;
         if (search) {
+          const safeSearch = escapeRegex(search);
           filter.$or = [
-            { title: { $regex: search, $options: 'i' } },
-            { caption: { $regex: search, $options: 'i' } },
-            { description: { $regex: search, $options: 'i' } },
+            { title: { $regex: safeSearch, $options: 'i' } },
+            { caption: { $regex: safeSearch, $options: 'i' } },
+            { description: { $regex: safeSearch, $options: 'i' } },
           ];
         }
 
@@ -254,17 +271,21 @@ export const galleryService = {
           .limit(limit)
           .lean();
 
-        matched = docs.map((d: any) => ({ ...d, id: String(d._id) }));
+        matched = docs.map((d: any) => {
+          const { _id, __v: _v, guestId: _gid, ...rest } = d;
+          return { ...rest, id: String(_id) };
+        });
+        queriedMongo = true;
       } catch {
         // fallback
       }
     }
 
-    if (matched.length === 0 && total === 0) {
+    if (!queriedMongo) {
       const state = db.getState() as any;
       let all: IMedia[] = state.media || [];
 
-      if (section && section !== 'all') all = all.filter((m) => m.sectionId === section);
+      if (sectionIdFilter) all = all.filter((m) => m.sectionId === sectionIdFilter);
       if (status && status !== 'all') all = all.filter((m) => m.publicationStatus === status);
       if (mediaSource && mediaSource !== 'all') all = all.filter((m) => m.mediaSource === mediaSource);
       if (search) {
@@ -277,7 +298,10 @@ export const galleryService = {
 
       all.sort((a, b) => (a.displayOrder || 0) - (b.displayOrder || 0));
       total = all.length;
-      matched = all.slice((page - 1) * limit, page * limit);
+      matched = all.slice((page - 1) * limit, page * limit).map((m: any) => {
+        const { guestId: _gid, __v: _v, ...rest } = m;
+        return rest;
+      });
     }
 
     return { photos: matched, total, page, limit };
@@ -290,18 +314,21 @@ export const galleryService = {
     let photo: IMedia | null = null;
 
     if (mongoose.connection.readyState === 1) {
-      try {
+      if (mongoose.Types.ObjectId.isValid(id)) {
         const doc = await Media.findById(id).lean();
-        if (doc) photo = { ...doc, id: String(doc._id) } as any;
-      } catch {
-        // fallback
+        if (doc) {
+          const { _id, __v: _v, guestId: _gid, ...rest } = doc as any;
+          photo = { ...rest, id: String(_id) } as any;
+        }
       }
-    }
-
-    if (!photo) {
+    } else {
       const state = db.getState() as any;
       const all: IMedia[] = state.media || [];
-      photo = all.find((m) => m.id === id || (m as any)._id === id) || null;
+      const found = all.find((m) => m.id === id || (m as any)._id === id) || null;
+      if (found) {
+        const { guestId: _gid, __v: _v, ...rest } = found as any;
+        photo = rest as any;
+      }
     }
 
     if (!photo) {
@@ -426,6 +453,7 @@ export const galleryService = {
 
     let matched: IMedia[] = [];
     let total = 0;
+    let queriedMongo = false;
 
     if (mongoose.connection.readyState === 1) {
       try {
@@ -439,20 +467,27 @@ export const galleryService = {
           .limit(limit)
           .lean();
 
-        matched = docs.map((d: any) => ({ ...d, id: String(d._id) }));
+        matched = docs.map((d: any) => {
+          const { _id, __v: _v, guestId: _gid, ...rest } = d;
+          return { ...rest, id: String(_id) };
+        });
+        queriedMongo = true;
       } catch {
         // fallback
       }
     }
 
-    if (matched.length === 0 && total === 0) {
+    if (!queriedMongo) {
       const state = db.getState() as any;
       let all: IMedia[] = (state.media || []).filter((m: IMedia) => m.mediaSource === 'customer');
       if (status && status !== 'all') all = all.filter((m) => m.moderationStatus === status);
 
       all.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
       total = all.length;
-      matched = all.slice((page - 1) * limit, page * limit);
+      matched = all.slice((page - 1) * limit, page * limit).map((m: any) => {
+        const { guestId: _gid, __v: _v, ...rest } = m;
+        return rest;
+      });
     }
 
     return { submissions: matched, total, page, limit };

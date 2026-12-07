@@ -5,7 +5,7 @@ import { contactService } from './contact.service.js';
 
 export const submitInquiry = catchAsync(async (req: Request, res: Response) => {
   const meta = {
-    ip: (req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress || '',
+    ip: req.ip || req.socket.remoteAddress || '',
     userAgent: req.headers['user-agent'] || '',
   };
   const inquiry = await contactService.createInquiry(req.body, meta);

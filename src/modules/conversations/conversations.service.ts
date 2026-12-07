@@ -1,8 +1,31 @@
 import mongoose from 'mongoose';
 import { Conversation, type IConversationDocument } from './conversation.model.js';
+import { Order } from '../orders/order.model.js';
+import { db } from '../../shared/config/db.js';
+import { authorizeOrderAccess, type OrderAccessContext } from '../orders/orders.service.js';
 import { broadcast } from '../../sockets/socketServer.js';
 import { jobQueue } from '../../jobs/jobQueue.js';
-import { BadRequestError } from '../../shared/errors/index.js';
+import { BadRequestError, NotFoundError } from '../../shared/errors/index.js';
+
+async function verifyThreadOwnership(orderNumber: string, ctx?: OrderAccessContext): Promise<void> {
+  if (!ctx) return;
+  const role = String(ctx.user?.role || '').toUpperCase();
+  if (['ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF'].includes(role)) {
+    return;
+  }
+
+  let orderDoc: any = null;
+  if (mongoose.connection.readyState === 1) {
+    orderDoc = await Order.findOne({ orderNumber }).select('orderNumber guestId customerPhone').lean();
+  }
+  if (!orderDoc) {
+    orderDoc = db.getState().orders.find((o) => o.orderNumber === orderNumber) || null;
+  }
+  if (!orderDoc) {
+    throw new NotFoundError(`Order #${orderNumber} not found`);
+  }
+  authorizeOrderAccess(orderDoc, ctx);
+}
 
 export interface ChatMessage {
   id: string;
@@ -28,18 +51,23 @@ export const conversationsService = {
   /**
    * Retrieve all messages for a specific order in chronological order
    */
-  async getMessagesByOrder(orderNumber: string): Promise<any[]> {
+  async getMessagesByOrder(orderNumber: string, ctx?: OrderAccessContext): Promise<any[]> {
     const cleanOrderNumber = String(orderNumber || '').trim();
     if (!cleanOrderNumber) {
       throw new BadRequestError('Order number is required');
     }
+
+    await verifyThreadOwnership(cleanOrderNumber, ctx);
 
     if (mongoose.connection.readyState === 1) {
       try {
         const dbMsgs = await Conversation.find({ orderNumber: cleanOrderNumber })
           .sort({ createdAt: 1 })
           .lean();
-        if (dbMsgs.length > 0) return dbMsgs;
+        return dbMsgs.map((m: any) => {
+          const { _id, __v: _v, ...rest } = m;
+          return { ...rest, id: _id ? String(_id) : rest.id };
+        });
       } catch (err: any) {
         console.warn(`[ConversationsService] Mongo find failed: ${err?.message}`);
       }
@@ -56,7 +84,7 @@ export const conversationsService = {
     if (mongoose.connection.readyState === 1) {
       try {
         const summaries = await Conversation.aggregate([
-          { $sort: { createdAt: 1 } },
+          { $sort: { orderNumber: 1, createdAt: 1 } },
           {
             $group: {
               _id: '$orderNumber',
@@ -82,28 +110,26 @@ export const conversationsService = {
           { $sort: { lastActivity: -1 } },
         ]);
 
-        if (summaries && summaries.length > 0) {
-          return summaries.map((s: any) => ({
-            orderNumber: s._id,
-            lastMessage: s.lastMessageDoc
-              ? {
-                  id: s.lastMessageDoc._id ? String(s.lastMessageDoc._id) : s.lastMessageDoc.id,
-                  orderNumber: s.lastMessageDoc.orderNumber,
-                  senderRole: s.lastMessageDoc.senderRole,
-                  senderName: s.lastMessageDoc.senderName,
-                  text: s.lastMessageDoc.text,
-                  isRead: s.lastMessageDoc.isRead,
-                  createdAt: s.lastMessageDoc.createdAt,
-                  timestamp: s.lastMessageDoc.createdAt
-                    ? new Date(s.lastMessageDoc.createdAt).toISOString()
-                    : undefined,
-                }
-              : null,
-            totalMessages: s.totalMessages,
-            unreadCount: s.unreadCount,
-            lastActivity: s.lastActivity,
-          }));
-        }
+        return (summaries || []).map((s: any) => ({
+          orderNumber: s._id,
+          lastMessage: s.lastMessageDoc
+            ? {
+                id: s.lastMessageDoc._id ? String(s.lastMessageDoc._id) : s.lastMessageDoc.id,
+                orderNumber: s.lastMessageDoc.orderNumber,
+                senderRole: s.lastMessageDoc.senderRole,
+                senderName: s.lastMessageDoc.senderName,
+                text: s.lastMessageDoc.text,
+                isRead: s.lastMessageDoc.isRead,
+                createdAt: s.lastMessageDoc.createdAt,
+                timestamp: s.lastMessageDoc.createdAt
+                  ? new Date(s.lastMessageDoc.createdAt).toISOString()
+                  : undefined,
+              }
+            : null,
+          totalMessages: s.totalMessages,
+          unreadCount: s.unreadCount,
+          lastActivity: s.lastActivity,
+        }));
       } catch (err: any) {
         console.warn(`[ConversationsService] Mongo aggregation failed: ${err?.message}`);
       }
@@ -131,7 +157,8 @@ export const conversationsService = {
     orderNumber: string,
     senderRole: 'customer' | 'admin' | 'system',
     senderName: string,
-    text: string
+    text: string,
+    ctx?: OrderAccessContext
   ): Promise<any> {
     const cleanOrderNumber = String(orderNumber || '').trim();
     const cleanText = String(text || '').trim();
@@ -146,6 +173,10 @@ export const conversationsService = {
     }
     if (cleanText.length > 1000) {
       throw new BadRequestError('Message exceeds maximum limit of 1000 characters');
+    }
+
+    if (senderRole === 'customer') {
+      await verifyThreadOwnership(cleanOrderNumber, ctx);
     }
 
     const isRead = false;
@@ -198,12 +229,15 @@ export const conversationsService = {
    */
   async markMessagesAsRead(
     orderNumber: string,
-    readerRole: 'customer' | 'admin'
+    readerRole: 'customer' | 'admin',
+    ctx?: OrderAccessContext
   ): Promise<{ modifiedCount: number; orderNumber: string; readerRole: string }> {
     const cleanOrderNumber = String(orderNumber || '').trim();
     if (!cleanOrderNumber) {
       throw new BadRequestError('Order number is required');
     }
+
+    await verifyThreadOwnership(cleanOrderNumber, ctx);
 
     const targetSenderRole = readerRole === 'admin' ? 'customer' : 'admin';
     let modifiedCount = 0;

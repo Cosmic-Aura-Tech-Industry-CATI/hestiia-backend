@@ -1,8 +1,19 @@
 import { Request, Response } from 'express';
+import fs from 'fs';
 import { catchAsync } from '../../../shared/utils/index.js';
 import { sendSuccess } from '../../../shared/responses/index.js';
 import { AppError } from '../../../shared/utils/appError.js';
 import { customerUploadService } from '../services/customerUpload.service.js';
+
+function pickSingleUploadedFile(req: Request): Express.Multer.File | undefined {
+  if (req.file) return req.file;
+  if (Array.isArray(req.files)) return req.files[0];
+  if (req.files && typeof req.files === 'object') {
+    const map = req.files as Record<string, Express.Multer.File[]>;
+    return map.photo?.[0] || map.image?.[0] || Object.values(map).flat()[0];
+  }
+  return undefined;
+}
 
 export const customerUploadController = {
   /**
@@ -10,16 +21,25 @@ export const customerUploadController = {
    * Guest customer photo submission
    */
   submitPhoto: catchAsync(async (req: Request, res: Response) => {
+    const file = pickSingleUploadedFile(req);
     const guestId = req.guestId;
     if (!guestId) {
+      if (file?.path && fs.existsSync(file.path)) {
+        try { fs.unlinkSync(file.path); } catch {}
+      }
       throw new AppError('Guest identity not initialized.', 401);
     }
 
-    const file = req.file || (req.files && Array.isArray(req.files) ? req.files[0] : undefined);
     const { caption, sectionId } = req.body;
-
-    const submission = await customerUploadService.submitCustomerPhoto(file as any, guestId, caption, sectionId);
-    sendSuccess(res, { submission }, 201, 'Photograph submitted successfully for staff review');
+    try {
+      const submission = await customerUploadService.submitCustomerPhoto(file as any, guestId, caption, sectionId);
+      sendSuccess(res, { submission }, 201, 'Photograph submitted successfully for staff review');
+    } catch (err) {
+      if (file?.path && fs.existsSync(file.path)) {
+        try { fs.unlinkSync(file.path); } catch {}
+      }
+      throw err;
+    }
   }),
 
   /**

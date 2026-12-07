@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import { db } from '../../../shared/config/db.js';
+import { MenuItem } from '../../menu/menu.model.js';
 import { AppError } from '../../../shared/utils/appError.js';
 import { Wishlist } from '../models/wishlist.model.js';
 import {
@@ -8,6 +9,20 @@ import {
   IEnrichedWishlistItem,
   IWishlistResponse,
 } from '../interfaces/wishlist.interface.js';
+
+function mapDish(d: any) {
+  return {
+    id: d._id ? d._id.toString() : d.id,
+    name: d.name,
+    slug: d.slug,
+    description: d.description || '',
+    price: d.price,
+    image: d.image || '/uploads/menu/default-dish.webp',
+    category: d.category || 'Uncategorized',
+    available: d.available !== false,
+    isVeg: d.isVeg !== false,
+  };
+}
 
 const EXPIRATION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 
@@ -58,14 +73,30 @@ export const wishlistService = {
 
     if (!wishlist || !wishlist.items || wishlist.items.length === 0) {
       return {
-        guestId,
         totalItems: 0,
         items: [],
         expiresAt,
       };
     }
 
-    const allDishes = db.getState().dishes || [];
+    let allDishes: any[] = [];
+    if (mongoose.connection.readyState === 1) {
+      const ids = wishlist.items.map((i) => i.menu_item_id).filter(Boolean);
+      const validIds = ids.filter((id) => mongoose.Types.ObjectId.isValid(id));
+      const slugs = ids.filter((id) => !mongoose.Types.ObjectId.isValid(id));
+      const orClauses: any[] = [];
+      if (validIds.length > 0) orClauses.push({ _id: { $in: validIds } });
+      if (slugs.length > 0) orClauses.push({ slug: { $in: slugs } });
+      if (orClauses.length > 0) {
+        const docs = await MenuItem.find({ $or: orClauses })
+          .select('name slug description price image category available isVeg')
+          .lean();
+        allDishes = docs.map(mapDish);
+      }
+    } else {
+      allDishes = db.getState().dishes || [];
+    }
+
     const validItems: IEnrichedWishlistItem[] = [];
     const staleItemIds: string[] = [];
 
@@ -96,7 +127,6 @@ export const wishlistService = {
     }
 
     return {
-      guestId,
       totalItems: validItems.length,
       items: validItems,
       expiresAt,
@@ -113,8 +143,19 @@ export const wishlistService = {
     }
 
     // Validate that the menu item exists in the current menu
-    const allDishes = db.getState().dishes || [];
-    const dish = allDishes.find((d) => d.id === trimmedId || d.slug === trimmedId);
+    let dish: any = null;
+    if (mongoose.connection.readyState === 1) {
+      const query: any = mongoose.Types.ObjectId.isValid(trimmedId)
+        ? { $or: [{ _id: trimmedId }, { slug: trimmedId }] }
+        : { slug: trimmedId };
+      const doc = await MenuItem.findOne(query)
+        .select('name slug description price image category available isVeg')
+        .lean();
+      if (doc) dish = mapDish(doc);
+    } else {
+      const allDishes = db.getState().dishes || [];
+      dish = allDishes.find((d) => d.id === trimmedId || d.slug === trimmedId);
+    }
     if (!dish) {
       throw new AppError('Food item not found on menu.', 404);
     }
@@ -317,14 +358,13 @@ export const wishlistService = {
   /**
    * Initialize guest session and return status
    */
-  async initializeSession(guestId: string): Promise<{ guestId: string; sessionActive: boolean; expiresAt: string }> {
+  async initializeSession(guestId: string): Promise<{ sessionActive: boolean; expiresAt: string }> {
     const wishlist = await this.findWishlistByGuestId(guestId);
     const expiresAt = wishlist?.expires_at
       ? new Date(wishlist.expires_at).toISOString()
       : this.getRefreshedExpiration().toISOString();
 
     return {
-      guestId,
       sessionActive: true,
       expiresAt,
     };

@@ -3,8 +3,29 @@ import { catchAsync } from '../../shared/utils/catchAsync.js';
 import { AuthenticatedRequest } from '../../shared/middlewares/auth.middleware.js';
 import { ordersService } from './orders.service.js';
 
+function extractOrderAccessCtx(req: Request) {
+  const authReq = req as AuthenticatedRequest;
+  const headerToken = req.headers['x-tracking-token'];
+  const trackingToken =
+    (typeof req.query.token === 'string' && req.query.token) ||
+    (typeof req.body?.trackingToken === 'string' && req.body.trackingToken) ||
+    (Array.isArray(headerToken) ? headerToken[0] : headerToken) ||
+    undefined;
+  const phone =
+    (typeof req.query.phone === 'string' && req.query.phone) ||
+    (typeof req.body?.phone === 'string' && req.body.phone) ||
+    (typeof req.body?.customerPhone === 'string' && req.body.customerPhone) ||
+    undefined;
+  return {
+    user: authReq.user,
+    guestId: req.guestId,
+    phone,
+    trackingToken,
+  };
+}
+
 export const createOrder = catchAsync(async (req: Request, res: Response) => {
-  const result = await ordersService.createOrder(req.body);
+  const result = await ordersService.createOrder(req.body, extractOrderAccessCtx(req));
   res.status(201).json({
     success: true,
     message: 'Your order has been received and sent to Hestiia kitchen!',
@@ -19,7 +40,7 @@ export const getAdminOrders = catchAsync(async (req: AuthenticatedRequest, res: 
 
 export const getOrderDetails = catchAsync(async (req: Request, res: Response) => {
   const orderId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
-  const result = await ordersService.getOrderDetails(orderId);
+  const result = await ordersService.getOrderDetails(orderId, extractOrderAccessCtx(req));
   res.status(200).json({ success: true, ...result });
 });
 
@@ -52,7 +73,7 @@ export const cancelOrder = catchAsync(async (req: Request, res: Response) => {
   const actor = authReq.user ? (authReq.user.name || authReq.user.username || 'Staff') : 'Customer';
   const reason = req.body.reason || (isCustomer ? 'Customer requested cancellation' : 'Staff cancelled order');
 
-  const order = await ordersService.cancelOrder(orderId, reason, actor, isCustomer);
+  const order = await ordersService.cancelOrder(orderId, reason, actor, isCustomer, extractOrderAccessCtx(req));
   res.status(200).json({
     success: true,
     order,
@@ -61,6 +82,6 @@ export const cancelOrder = catchAsync(async (req: Request, res: Response) => {
 });
 
 export const trackOrder = catchAsync(async (req: Request, res: Response) => {
-  const order = await ordersService.trackOrder(String(req.params.orderNumber));
+  const order = await ordersService.trackOrder(String(req.params.orderNumber), extractOrderAccessCtx(req));
   res.status(200).json({ success: true, order });
 });

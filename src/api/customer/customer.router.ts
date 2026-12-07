@@ -18,11 +18,33 @@ import { loyaltyRouter } from '../../modules/loyalty/index.js';
 import { offersRouter } from '../../modules/offers/index.js';
 import { pricingRouter } from '../../modules/pricing/index.js';
 import { tablesRouter } from '../../modules/tables/index.js';
-import { notificationsRouter } from '../../modules/notifications/index.js';
+import { optionalAuth, AuthenticatedRequest } from '../../shared/middlewares/auth.middleware.js';
+import { guestIdentityMiddleware } from '../../modules/wishlist/middleware/guestIdentity.middleware.js';
 import { catchAsync } from '../../shared/utils/index.js';
 import { sendSuccess } from '../../shared/responses/index.js';
 
 const router = Router();
+
+function getCustomerAccessContext(req: Request) {
+  const authReq = req as AuthenticatedRequest;
+  const headerToken = req.headers['x-tracking-token'];
+  const trackingToken =
+    (typeof req.query.token === 'string' && req.query.token) ||
+    (typeof req.body?.trackingToken === 'string' && req.body.trackingToken) ||
+    (Array.isArray(headerToken) ? headerToken[0] : headerToken) ||
+    undefined;
+  const phone =
+    (typeof req.query.phone === 'string' && req.query.phone) ||
+    (typeof req.body?.phone === 'string' && req.body.phone) ||
+    (typeof req.body?.customerPhone === 'string' && req.body.customerPhone) ||
+    undefined;
+  return {
+    user: authReq.user,
+    guestId: req.guestId,
+    phone,
+    trackingToken,
+  };
+}
 
 // 1. Restaurant Details, Status & Public Settings
 router.use('/restaurant', restaurantRouter);
@@ -39,59 +61,65 @@ router.get('/categories', catchAsync(async (_req: Request, res: Response) => {
 }));
 
 // 3. Orders & Tracking
-router.post('/orders', catchAsync(async (req: Request, res: Response) => {
-  const result = await ordersService.createOrder(req.body);
+router.post('/orders', optionalAuth, guestIdentityMiddleware, catchAsync(async (req: Request, res: Response) => {
+  const result = await ordersService.createOrder(req.body, getCustomerAccessContext(req));
   sendSuccess(res, result, 201, 'Order placed successfully');
 }));
 
-router.get('/orders/:id', catchAsync(async (req: Request, res: Response) => {
-  const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
-  const result = await ordersService.getOrderDetails(id);
-  sendSuccess(res, result);
+router.post('/orders/qr-payment', optionalAuth, guestIdentityMiddleware, catchAsync(async (req: Request, res: Response) => {
+  const ctx = getCustomerAccessContext(req);
+  const result = await paymentsService.generateQrPayment(
+    { ...req.body, phone: ctx.phone, trackingToken: ctx.trackingToken },
+    { user: ctx.user, guestId: ctx.guestId }
+  );
+  sendSuccess(res, result, 200, 'UPI QR payment generated');
 }));
 
-router.post('/orders/initiate-payment', catchAsync(async (req: Request, res: Response) => {
-  const result = await paymentsService.createPaymentIntent(req.body);
-  sendSuccess(res, result, 200, 'Payment intent created');
-}));
-
-router.post('/orders/verify-payment', catchAsync(async (req: Request, res: Response) => {
-  const payment = await paymentsService.verifyOnlinePayment(req.body);
-  sendSuccess(res, { payment }, 200, 'Payment verified successfully');
-}));
-
-router.post('/orders/submit-upi', catchAsync(async (req: Request, res: Response) => {
-  const payment = await paymentsService.submitManualUpiReference(req.body);
+router.post('/orders/submit-upi', optionalAuth, guestIdentityMiddleware, catchAsync(async (req: Request, res: Response) => {
+  const ctx = getCustomerAccessContext(req);
+  const payment = await paymentsService.submitManualUpiReference(
+    { ...req.body, phone: ctx.phone, trackingToken: ctx.trackingToken },
+    { user: ctx.user, guestId: ctx.guestId }
+  );
   sendSuccess(res, { payment }, 200, 'UPI reference submitted for verification');
 }));
 
-router.post('/orders/:id/cancel', catchAsync(async (req: Request, res: Response) => {
+router.post('/orders/:id/cancel', optionalAuth, guestIdentityMiddleware, catchAsync(async (req: Request, res: Response) => {
   const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
-  const order = await ordersService.cancelOrder(id, req.body.reason, 'Customer', true);
+  const ctx = getCustomerAccessContext(req);
+  const order = await ordersService.cancelOrder(id, req.body.reason, 'Customer', true, ctx);
   sendSuccess(res, { order }, 200, 'Order cancelled successfully');
 }));
 
-// 4. Invoices
-router.get('/invoices/:id', catchAsync(async (req: Request, res: Response) => {
+router.get('/orders/:id', optionalAuth, guestIdentityMiddleware, catchAsync(async (req: Request, res: Response) => {
   const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
-  const result = await invoicesService.getInvoiceDetails(id);
+  const result = await ordersService.getOrderDetails(id, getCustomerAccessContext(req));
+  sendSuccess(res, result);
+}));
+
+// 4. Invoices
+router.get('/invoices/:id', optionalAuth, guestIdentityMiddleware, catchAsync(async (req: Request, res: Response) => {
+  const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+  const result = await invoicesService.getInvoiceDetails(id, getCustomerAccessContext(req));
   sendSuccess(res, result);
 }));
 
 // 5. Dining Table Reservations & Floor Plan
 router.use('/tables', tablesRouter);
 
-// Notifications & Live In-App Alerts
-router.use('/notifications', notificationsRouter);
-
-router.post('/bookings', catchAsync(async (req: Request, res: Response) => {
+router.post('/bookings', optionalAuth, guestIdentityMiddleware, catchAsync(async (req: Request, res: Response) => {
   const result = await bookingsService.createBooking(req.body);
   sendSuccess(res, result, 201, 'Table reservation requested');
 }));
 
-router.get('/bookings/:ref', catchAsync(async (req: Request, res: Response) => {
+router.get('/bookings/:ref', optionalAuth, guestIdentityMiddleware, catchAsync(async (req: Request, res: Response) => {
   const ref = Array.isArray(req.params.ref) ? req.params.ref[0] : req.params.ref;
-  const result = await bookingsService.getBookingByRef(ref);
+  const ctx = getCustomerAccessContext(req);
+  const result = await bookingsService.getBookingByRef(ref, {
+    user: ctx.user,
+    phone: ctx.phone,
+    trackingToken: ctx.trackingToken,
+  });
   sendSuccess(res, { confirmation: result });
 }));
 

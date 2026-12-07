@@ -20,7 +20,7 @@ router.get('/:id', controller.getTableById);
 router.patch(
   '/:id/status',
   protect,
-  restrictTo('SUPERADMIN', 'MANAGER', 'STAFF', 'CHEF'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF', 'CHEF'),
   controller.updateTableStatus
 );
 
@@ -31,21 +31,21 @@ router.patch(
 router.post(
   '/',
   protect,
-  restrictTo('SUPERADMIN', 'MANAGER'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'),
   controller.createTable
 );
 
 router.patch(
   '/:id',
   protect,
-  restrictTo('SUPERADMIN', 'MANAGER'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'),
   controller.updateTable
 );
 
 router.put(
   '/:id',
   protect,
-  restrictTo('SUPERADMIN', 'MANAGER'),
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'),
   controller.updateTable
 );
 

@@ -1,8 +1,12 @@
 import mongoose from 'mongoose';
+import crypto from 'crypto';
 import { Booking, type IBookingDocument } from './booking.model.js';
 import { Customer } from '../customers/customer.model.js';
 import { db } from '../../shared/config/store.js';
 import { AppError } from '../../shared/utils/appError.js';
+import { escapeRegex } from '../../shared/utils/index.js';
+import { notificationsService } from '../notifications/notifications.service.js';
+import { generateOrderAccessToken, verifyOrderAccessToken } from '../../sockets/socketServer.js';
 import type { CreateBookingDTO, UpdateBookingStatusDTO, BookingConfirmationDTO } from './bookings.dto.js';
 
 const RESTAURANT_PROFILE = {
@@ -18,8 +22,13 @@ const RESTAURANT_PROFILE = {
 
 function generateBookingRef(dateStr: string): string {
   const cleanDate = (dateStr || '').replace(/\D/g, '').slice(2, 6);
-  const randomSuffix = Math.floor(1000 + Math.random() * 9000);
+  const randomSuffix = crypto.randomInt(1000, 10000);
   return `HST-TB-${cleanDate || 'VIP'}-${randomSuffix}`;
+}
+
+function normalizePhoneTail(raw?: string): string {
+  const digits = String(raw || '').replace(/\D/g, '');
+  return digits.length >= 10 ? digits.slice(-10) : digits;
 }
 
 export const bookingsService = {
@@ -54,18 +63,20 @@ export const bookingsService = {
   /**
    * Lookup helper: by ObjectId or bookingRef
    */
-  async findBookingDoc(idOrRef: string) {
+  async findBookingDoc(idOrRef: string, lean = false) {
     const clean = idOrRef.trim();
     if (mongoose.Types.ObjectId.isValid(clean)) {
-      const byId = await Booking.findById(clean);
+      const q = Booking.findById(clean);
+      const byId = lean ? await q.lean() : await q;
       if (byId) return byId;
     }
-    return Booking.findOne({
+    const q = Booking.findOne({
       $or: [
         { bookingRef: clean.toUpperCase() },
         { phone: clean },
       ],
     });
+    return lean ? q.lean() : q;
   },
 
   /**
@@ -129,6 +140,10 @@ export const bookingsService = {
     db.updateState((s) => s.bookings.unshift(formatted as any));
     db.logAudit('TABLE_BOOKING_REQUESTED', 'Public Customer', `Reservation inquiry #${bookingRef} by ${name} for ${date} ${time}`);
 
+    notificationsService.notifyBookingCreated(formatted).catch((err: any) => {
+      console.warn(`[BookingsService] Notification dispatch failed: ${err?.message}`);
+    });
+
     const confirmation: BookingConfirmationDTO = {
       id: formatted.id,
       bookingRef,
@@ -147,13 +162,24 @@ export const bookingsService = {
       createdAt: formatted.createdAt.toString(),
     };
 
-    return { bookingId: formatted.id, bookingRef, booking: formatted, confirmation };
+    const { _id: _omitId, staffNotes: _omitStaffNotes, ...publicBooking } = formatted;
+
+    return {
+      bookingId: formatted.id,
+      bookingRef,
+      trackingToken: generateOrderAccessToken(bookingRef),
+      booking: publicBooking,
+      confirmation,
+    };
   },
 
   /**
-   * 2. Public Reservation Lookup & Verification Voucher (Optimized lean query)
+   * 2. Public Reservation Lookup & Verification Voucher (Authorized by phone, HMAC token, or Staff/Admin role)
    */
-  async getBookingByRef(ref: string): Promise<BookingConfirmationDTO> {
+  async getBookingByRef(
+    ref: string,
+    ctx?: { user?: { role?: string; phone?: string }; phone?: string; trackingToken?: string }
+  ): Promise<BookingConfirmationDTO> {
     const cleanRef = String(ref || '').trim();
     let found: any = null;
 
@@ -171,12 +197,26 @@ export const bookingsService = {
       throw new AppError('Booking confirmation not found with reference: ' + ref, 404);
     }
 
+    const role = String(ctx?.user?.role || '').toUpperCase();
+    const isStaffOrAdmin = ['ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF'].includes(role);
+    const refCode = found.bookingRef || `HST-TB-RES-${found._id.toString().slice(-4)}`;
+
+    if (ctx && !isStaffOrAdmin) {
+      const tokenValid = Boolean(ctx.trackingToken && verifyOrderAccessToken(refCode, ctx.trackingToken));
+      const suppliedPhone = normalizePhoneTail(ctx.phone || ctx.user?.phone);
+      const bookingPhone = normalizePhoneTail(found.phone);
+      const phoneValid = Boolean(suppliedPhone && suppliedPhone.length >= 8 && bookingPhone && suppliedPhone === bookingPhone);
+      if (!tokenValid && !phoneValid) {
+        throw new AppError('Booking verification required. Provide your matching phone number or confirmation token.', 403);
+      }
+    }
+
     return {
       id: found._id.toString(),
-      bookingRef: found.bookingRef || `HST-TB-RES-${found._id.toString().slice(-4)}`,
+      bookingRef: refCode,
       customerName: found.customerName,
       phone: found.phone,
-      email: found.email || undefined,
+      email: isStaffOrAdmin ? (found.email || undefined) : undefined,
       date: found.date,
       time: found.time,
       guests: found.guests,
@@ -200,7 +240,7 @@ export const bookingsService = {
     const filter: any = {};
 
     if (search && String(search).trim()) {
-      const q = String(search).trim().replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&');
+      const q = escapeRegex(String(search).trim());
       filter.$or = [
         { customerName: { $regex: q, $options: 'i' } },
         { phone: { $regex: q, $options: 'i' } },
@@ -244,7 +284,7 @@ export const bookingsService = {
    * 4. Single Booking Details by ID
    */
   async getBookingById(id: string) {
-    const doc = await this.findBookingDoc(id);
+    const doc = await this.findBookingDoc(id, true);
     if (!doc) {
       throw new AppError('Table booking not found.', 404);
     }
