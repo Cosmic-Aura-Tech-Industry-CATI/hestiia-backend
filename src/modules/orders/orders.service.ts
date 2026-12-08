@@ -9,6 +9,7 @@ import { restaurantService } from '../restaurant/restaurant.service.js';
 import { taxService } from '../tax/tax.service.js';
 import { offersService } from '../offers/offers.service.js';
 import { buildUpiQrUri } from '../payments/payments.service.js';
+import { generateUniqueUpiTransactionRef } from '../../shared/utils/upi.js';
 import { db } from '../../shared/config/db.js';
 import type { Invoice, Payment } from '../../shared/config/store.js';
 import { AppError } from '../../shared/utils/appError.js';
@@ -408,87 +409,115 @@ export const ordersService = {
     const grandTotalPaise = Math.max(0, taxableSubtotalPaise + taxInPaise + deliveryInPaise);
     const grandTotal = grandTotalPaise / 100;
 
-    // Auto-generate unique order number atomically via MongoDB Counter collection
+    const isMongoConnected = mongoose.connection.readyState === 1;
+
+    // Auto-generate unique order number atomically via MongoDB Counter collection (or in-memory fallback)
     const currentYear = new Date().getFullYear();
-    const sequence = await Counter.getNextSequence(`order_number_${currentYear}`, 1001);
+    const sequence = isMongoConnected
+      ? await Counter.getNextSequence(`order_number_${currentYear}`, 1001)
+      : 1001 + (db.getState().orders.length || 0);
     const orderNumber = `HST-${currentYear}-${sequence}`;
     const invoiceNumber = `HST-INV-${sequence}`;
     const now = new Date();
-    const initialPaymentStatus = 'pending';
+    const initialPaymentStatus = 'pending' as const;
     const guestId = ctx?.guestId || (data.guestId ? String(data.guestId) : undefined);
 
-    const qrUri = normalizedPaymentMethod === 'upi' ? buildUpiQrUri(orderNumber, grandTotal) : undefined;
+    const transactionReference =
+      normalizedPaymentMethod === 'upi' ? generateUniqueUpiTransactionRef(orderNumber) : undefined;
+    const qrUri =
+      normalizedPaymentMethod === 'upi'
+        ? buildUpiQrUri(orderNumber, grandTotal, transactionReference)
+        : undefined;
     const qrPayment =
       normalizedPaymentMethod === 'upi' && qrUri
         ? {
-            provider: 'upi_qr',
+            provider: 'DIRECT_UPI',
             upiId: paymentConfig.upiId,
+            payeeName: paymentConfig.payeeName,
             merchantName: paymentConfig.merchantName,
             amount: grandTotal,
             amountInPaise: grandTotalPaise,
             currency: 'INR',
             orderNumber,
+            transactionReference,
+            upiUri: qrUri,
             qrUri,
             qrString: qrUri,
           }
         : undefined;
 
-    // 1. Persist directly in MongoDB Atlas (unique sparse index on idempotencyKey guards concurrent races)
-    let createdOrder: any;
-    try {
-      createdOrder = await Order.create({
-        orderNumber,
-        idempotencyKey: normalizedIdempotencyKey,
-        guestId,
-        customerName: customerName.trim(),
-        customerPhone: customerPhone.trim(),
-        customerEmail: customerEmail ? customerEmail.trim().toLowerCase() : undefined,
-        deliveryAddress: deliveryAddress
-          ? deliveryAddress.trim()
-          : normalizedFulfillment === 'dine-in'
-          ? 'Dine-In Table'
-          : 'Pickup Counter',
-        fulfillmentType: normalizedFulfillment,
-        items: verifiedItems,
-        subtotal: calculatedSubtotal,
-        subtotalInPaise: calculatedSubtotalPaise,
-        taxAmount,
-        taxInPaise,
-        deliveryCharge,
-        deliveryInPaise,
-        discountAmount,
-        discountInPaise,
-        grandTotal,
-        grandTotalInPaise: grandTotalPaise,
-        paymentMethod: normalizedPaymentMethod,
-        paymentStatus: initialPaymentStatus,
-        orderStatus: 'pending',
-        notes: notes ? String(notes).trim() : '',
-        statusHistory: [
-          {
-            status: 'pending',
-            timestamp: now,
-            actor: 'Customer Order Portal',
-            note: `Order placed via ${normalizedFulfillment.toUpperCase()} with payment method ${normalizedPaymentMethod.toUpperCase()}`,
-          },
-        ],
-        invoiceNumber,
-      });
-    } catch (err: any) {
-      if (err?.code === 11000 && normalizedIdempotencyKey) {
-        const racedExisting = await Order.findOne({ idempotencyKey: normalizedIdempotencyKey }).lean();
-        if (racedExisting) {
-          return this.buildIdempotentReplayResponse(racedExisting, replayCtx);
+    const orderPayload = {
+      orderNumber,
+      idempotencyKey: normalizedIdempotencyKey,
+      guestId,
+      customerName: customerName.trim(),
+      customerPhone: customerPhone.trim(),
+      customerEmail: customerEmail ? customerEmail.trim().toLowerCase() : undefined,
+      deliveryAddress: deliveryAddress
+        ? deliveryAddress.trim()
+        : normalizedFulfillment === 'dine-in'
+        ? 'Dine-In Table'
+        : 'Pickup Counter',
+      fulfillmentType: normalizedFulfillment,
+      items: verifiedItems,
+      subtotal: calculatedSubtotal,
+      subtotalInPaise: calculatedSubtotalPaise,
+      taxAmount,
+      taxInPaise,
+      deliveryCharge,
+      deliveryInPaise,
+      discountAmount,
+      discountInPaise,
+      grandTotal,
+      grandTotalInPaise: grandTotalPaise,
+      paymentMethod: normalizedPaymentMethod,
+      paymentStatus: initialPaymentStatus,
+      orderStatus: 'pending' as const,
+      notes: notes ? String(notes).trim() : '',
+      statusHistory: [
+        {
+          status: 'pending',
+          timestamp: now,
+          actor: 'Customer Order Portal',
+          note: `Order placed via ${normalizedFulfillment.toUpperCase()} with payment method ${normalizedPaymentMethod.toUpperCase()}`,
+        },
+      ],
+      invoiceNumber,
+    };
+
+    // 1. Persist directly in MongoDB Atlas (or construct in-memory record if DB is disconnected)
+    let formattedOrder: any;
+    if (isMongoConnected) {
+      let createdOrder: any;
+      try {
+        createdOrder = await Order.create(orderPayload);
+      } catch (err: any) {
+        if (err?.code === 11000 && normalizedIdempotencyKey) {
+          const racedExisting = await Order.findOne({ idempotencyKey: normalizedIdempotencyKey }).lean();
+          if (racedExisting) {
+            return this.buildIdempotentReplayResponse(racedExisting, replayCtx);
+          }
         }
+        throw err;
       }
-      throw err;
+      formattedOrder = this.formatOrder((createdOrder as any).toJSON());
+    } else {
+      formattedOrder = this.formatOrder({
+        id: 'ord_' + Date.now(),
+        ...orderPayload,
+        statusHistory: orderPayload.statusHistory.map((sh) => ({
+          ...sh,
+          timestamp: sh.timestamp.toISOString(),
+        })),
+        createdAt: now.toISOString(),
+        updatedAt: now.toISOString(),
+      });
     }
 
     if (cleanCouponCode) {
       offersService.recordOfferUsage(cleanCouponCode).catch(() => {});
     }
 
-    const formattedOrder = this.formatOrder((createdOrder as any).toJSON());
     const trackingToken = generateOrderAccessToken(orderNumber);
 
     // 2. Synchronize customer profile directly in MongoDB Atlas Customer collection
@@ -503,37 +532,42 @@ export const ordersService = {
       .catch(() => {});
 
     // 3. Persist Invoice and Payment records directly in MongoDB Atlas
-    await Promise.allSettled([
-      InvoiceModel.create({
-        invoiceNumber,
-        orderId: formattedOrder.id,
-        orderNumber,
-        customerName: formattedOrder.customerName,
-        customerPhone: formattedOrder.customerPhone,
-        customerAddress: formattedOrder.deliveryAddress,
-        items: verifiedItems,
-        subtotal: calculatedSubtotal,
-        taxAmount,
-        deliveryCharge,
-        discountAmount,
-        grandTotal,
-        paymentMethod: formattedOrder.paymentMethod,
-        paymentStatus: initialPaymentStatus,
-        issuedAt: now,
-      }),
-      PaymentModel.create({
-        paymentReference: `PAY_${orderNumber}`,
-        orderId: formattedOrder.id,
-        orderNumber,
-        amount: grandTotal,
-        amountInPaise: grandTotalPaise,
-        paymentMethod: formattedOrder.paymentMethod,
-        paymentStatus: initialPaymentStatus,
-        transactionDate: now,
-        idempotencyKey: normalizedIdempotencyKey,
-        qrUri,
-      }),
-    ]);
+    if (isMongoConnected) {
+      await Promise.allSettled([
+        InvoiceModel.create({
+          invoiceNumber,
+          orderId: formattedOrder.id,
+          orderNumber,
+          customerName: formattedOrder.customerName,
+          customerPhone: formattedOrder.customerPhone,
+          customerAddress: formattedOrder.deliveryAddress,
+          items: verifiedItems,
+          subtotal: calculatedSubtotal,
+          taxAmount,
+          deliveryCharge,
+          discountAmount,
+          grandTotal,
+          paymentMethod: formattedOrder.paymentMethod,
+          paymentStatus: initialPaymentStatus,
+          issuedAt: now,
+        }),
+        PaymentModel.create({
+          paymentReference: `PAY_${orderNumber}`,
+          transactionReference,
+          orderId: formattedOrder.id,
+          orderNumber,
+          amount: grandTotal,
+          amountInPaise: grandTotalPaise,
+          paymentMethod: formattedOrder.paymentMethod,
+          provider: normalizedPaymentMethod === 'upi' ? 'DIRECT_UPI' : 'CASH',
+          upiId: normalizedPaymentMethod === 'upi' ? paymentConfig.upiId : undefined,
+          paymentStatus: initialPaymentStatus,
+          transactionDate: now,
+          idempotencyKey: normalizedIdempotencyKey,
+          qrUri,
+        }),
+      ]);
+    }
 
     // 4. Keep in-memory store synchronized for legacy modules
     const newInvoice: Invoice = {
@@ -558,11 +592,14 @@ export const ordersService = {
     const newPayment: Payment = {
       id: 'pay_' + Date.now(),
       paymentReference: `PAY_${orderNumber}`,
+      transactionReference,
       orderId: formattedOrder.id,
       orderNumber,
       amount: grandTotal,
       amountInPaise: grandTotalPaise,
       paymentMethod: formattedOrder.paymentMethod,
+      provider: normalizedPaymentMethod === 'upi' ? 'DIRECT_UPI' : 'CASH',
+      upiId: normalizedPaymentMethod === 'upi' ? paymentConfig.upiId : undefined,
       paymentStatus: initialPaymentStatus,
       transactionDate: now.toISOString(),
       idempotencyKey: normalizedIdempotencyKey,

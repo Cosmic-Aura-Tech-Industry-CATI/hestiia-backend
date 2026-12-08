@@ -8,13 +8,20 @@ export interface IPaymentDocument extends mongoose.Document {
   amount: number;
   amountInPaise?: number;
   paymentMethod: 'upi' | 'qr' | 'cod';
+  provider?: 'DIRECT_UPI' | 'CASH';
   paymentStatus: 'pending' | 'authorized' | 'paid' | 'failed' | 'refunded' | 'awaiting_verification';
+  transactionReference?: string;
+  upiId?: string;
   transactionDate: Date;
   qrUri?: string;
   upiUtr?: string;
+  bankTransactionRef?: string;
   upiSubmittedAt?: Date;
   upiVerifiedAt?: Date;
   upiVerifiedBy?: string;
+  verifiedAt?: Date;
+  verifiedBy?: string;
+  paymentNotes?: string;
   refundReference?: string;
   refundAmount?: number;
   refundReason?: string;
@@ -58,11 +65,26 @@ const paymentSchema = new Schema<IPaymentDocument>(
       required: true,
       default: 'upi',
     },
+    provider: {
+      type: String,
+      enum: ['DIRECT_UPI', 'CASH'],
+      default: 'DIRECT_UPI',
+    },
     paymentStatus: {
       type: String,
       enum: ['pending', 'authorized', 'paid', 'failed', 'refunded', 'awaiting_verification'],
       required: true,
       default: 'pending',
+    },
+    transactionReference: {
+      type: String,
+      unique: true,
+      sparse: true,
+      trim: true,
+    },
+    upiId: {
+      type: String,
+      trim: true,
     },
     transactionDate: {
       type: Date,
@@ -76,6 +98,11 @@ const paymentSchema = new Schema<IPaymentDocument>(
       sparse: true,
       trim: true,
     },
+    bankTransactionRef: {
+      type: String,
+      sparse: true,
+      trim: true,
+    },
     upiSubmittedAt: {
       type: Date,
     },
@@ -84,6 +111,16 @@ const paymentSchema = new Schema<IPaymentDocument>(
     },
     upiVerifiedBy: {
       type: String,
+    },
+    verifiedAt: {
+      type: Date,
+    },
+    verifiedBy: {
+      type: String,
+    },
+    paymentNotes: {
+      type: String,
+      trim: true,
     },
     refundReference: {
       type: String,
