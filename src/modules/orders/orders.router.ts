@@ -19,6 +19,9 @@ router.get('/', protect, restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF'), 
 // ==========================================
 // 3. PARAMETERIZED ORDER OPERATIONS
 // ==========================================
+router.post('/:id/payment/upi', optionalAuth, guestIdentityMiddleware, ordersController.initiateOrderUpiPayment);
+router.get('/:id/payment-status', optionalAuth, guestIdentityMiddleware, ordersController.getOrderPaymentStatus);
+router.patch('/:id/verify-payment', protect, restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'), ordersController.verifyOrderUpiPayment);
 router.post('/:id/cancel', optionalAuth, guestIdentityMiddleware, ordersController.cancelOrder);
 router.patch('/:id/status', protect, restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF'), ordersController.updateOrderStatus);
 router.patch('/:id/payment', protect, restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'), ordersController.updateOrderPayment);

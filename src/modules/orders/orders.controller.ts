@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { catchAsync } from '../../shared/utils/catchAsync.js';
 import { AuthenticatedRequest } from '../../shared/middlewares/auth.middleware.js';
 import { ordersService } from './orders.service.js';
+import { paymentsService } from '../payments/payments.service.js';
 
 function extractOrderAccessCtx(req: Request) {
   const authReq = req as AuthenticatedRequest;
@@ -84,4 +85,47 @@ export const cancelOrder = catchAsync(async (req: Request, res: Response) => {
 export const trackOrder = catchAsync(async (req: Request, res: Response) => {
   const order = await ordersService.trackOrder(String(req.params.orderNumber), extractOrderAccessCtx(req));
   res.status(200).json({ success: true, order });
+});
+
+export const initiateOrderUpiPayment = catchAsync(async (req: Request, res: Response) => {
+  const orderId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+  const ctx = extractOrderAccessCtx(req);
+  const result = await paymentsService.generateQrPayment(
+    { orderId, phone: ctx.phone, trackingToken: ctx.trackingToken },
+    { user: ctx.user, guestId: ctx.guestId }
+  );
+  res.status(200).json({
+    success: true,
+    message: 'Direct UPI payment URI generated successfully.',
+    ...result,
+  });
+});
+
+export const getOrderPaymentStatus = catchAsync(async (req: Request, res: Response) => {
+  const orderId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+  const status = await paymentsService.getOrderPaymentStatus(orderId, extractOrderAccessCtx(req));
+  res.status(200).json({
+    success: true,
+    ...status,
+  });
+});
+
+export const verifyOrderUpiPayment = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
+  const orderId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+  const actor = req.user?.name || req.user?.username || 'Admin';
+  const payment = await paymentsService.verifyManualUpi(
+    {
+      ...req.body,
+      orderId,
+    },
+    actor
+  );
+  res.status(200).json({
+    success: true,
+    message:
+      payment.paymentStatus === 'paid'
+        ? 'Direct UPI payment verified and order confirmed.'
+        : 'Direct UPI payment marked as failed.',
+    payment,
+  });
 });
