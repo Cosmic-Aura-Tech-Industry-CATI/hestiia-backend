@@ -3,17 +3,18 @@ import { db, Payment as PaymentModel, Order, Invoice } from '../../shared/config
 import type { Payment } from '../../shared/config/store.js';
 import { AppError } from '../../shared/utils/appError.js';
 import { escapeRegex } from '../../shared/utils/index.js';
+import { buildDirectUpiUri, generateUniqueUpiTransactionRef } from '../../shared/utils/upi.js';
 import { paymentConfig } from '../../config/payment.js';
 import { eventBus, DOMAIN_EVENTS } from '../../events/eventBus.js';
 import { logger } from '../../config/logger.js';
 import { verifyOrderAccessToken } from '../../sockets/socketServer.js';
 
-export function buildUpiQrUri(orderNumber: string, amountRupees: number): string {
-  const upiId = paymentConfig.upiId || 'hestiia@upi';
-  const merchantName = paymentConfig.merchantName || 'Hestiia Restaurant';
-  const amount = Math.max(0, Number(amountRupees) || 0).toFixed(2);
-  const note = `Hestiia Order ${orderNumber}`;
-  return `upi://pay?pa=${encodeURIComponent(upiId)}&pn=${encodeURIComponent(merchantName)}&am=${amount}&cu=INR&tr=${encodeURIComponent(orderNumber)}&tn=${encodeURIComponent(note)}`;
+export function buildUpiQrUri(orderNumber: string, amountRupees: number, transactionReference?: string): string {
+  return buildDirectUpiUri({
+    orderNumber,
+    amountRupees,
+    transactionReference: transactionReference || orderNumber,
+  });
 }
 
 async function findOrderDocForPayment(orderIdOrNumber: string): Promise<any | null> {
@@ -203,47 +204,69 @@ export const paymentsService = {
     }
 
     const amountInPaise = order.grandTotalInPaise || Math.round(order.grandTotal * 100);
-    const qrUri = buildUpiQrUri(order.orderNumber, order.grandTotal);
+    const transactionReference = generateUniqueUpiTransactionRef(order.orderNumber);
+    const qrUri = buildDirectUpiUri({
+      amountRupees: order.grandTotal,
+      orderNumber: order.orderNumber,
+      transactionReference,
+    });
+    const paymentReference = `PAY_${order.orderNumber}`;
 
     if (mongoose.connection.readyState === 1) {
-      await PaymentModel.findOneAndUpdate(
+      const updatedDoc = await PaymentModel.findOneAndUpdate(
         {
           $or: [{ orderId: order.id }, { orderNumber: order.orderNumber }],
+          paymentStatus: { $nin: ['paid', 'refunded'] },
         },
         {
           $set: {
-            paymentReference: `PAY_${order.orderNumber}`,
+            paymentReference,
             orderId: order.id,
             orderNumber: order.orderNumber,
             amount: order.grandTotal,
             amountInPaise,
             paymentMethod: 'upi',
+            provider: 'DIRECT_UPI',
+            upiId: paymentConfig.upiId,
+            transactionReference,
+            paymentStatus: 'pending',
             qrUri,
             transactionDate: new Date(),
-          },
-          $setOnInsert: {
-            paymentStatus: 'pending',
           },
         },
         { upsert: true, new: true }
       );
+      if (!updatedDoc) {
+        throw new AppError('This order has already been paid or cannot initiate UPI payment.', 400);
+      }
     }
 
     db.updateState((s) => {
       let payment = s.payments.find((p) => p.orderId === order.id || p.orderNumber === order.orderNumber);
       if (payment) {
+        if (payment.paymentStatus === 'paid') {
+          throw new AppError('This order has already been paid in full.', 400);
+        }
         payment.paymentMethod = 'upi';
+        payment.provider = 'DIRECT_UPI';
+        payment.upiId = paymentConfig.upiId;
+        payment.transactionReference = transactionReference;
+        payment.paymentStatus = 'pending';
         payment.qrUri = qrUri;
+        payment.amount = order.grandTotal;
         payment.amountInPaise = amountInPaise;
       } else {
         s.payments.unshift({
           id: 'pay_' + Date.now(),
-          paymentReference: `PAY_${order.orderNumber}`,
+          paymentReference,
+          transactionReference,
           orderId: order.id,
           orderNumber: order.orderNumber,
           amount: order.grandTotal,
           amountInPaise,
           paymentMethod: 'upi',
+          provider: 'DIRECT_UPI',
+          upiId: paymentConfig.upiId,
           paymentStatus: 'pending',
           transactionDate: new Date().toISOString(),
           qrUri,
@@ -252,26 +275,70 @@ export const paymentsService = {
     });
 
     const result = {
-      provider: 'upi_qr',
+      provider: 'DIRECT_UPI' as const,
       upiId: paymentConfig.upiId,
+      payeeName: paymentConfig.payeeName,
       merchantName: paymentConfig.merchantName,
       amount: order.grandTotal,
       amountInPaise,
       currency: 'INR',
       orderId: order.id,
       orderNumber: order.orderNumber,
+      transactionReference,
+      paymentReference,
+      paymentStatus: 'pending' as const,
+      upiUri: qrUri,
+      upiLink: qrUri,
       qrUri,
       qrString: qrUri,
+      qrUrl: qrUri,
     };
 
     eventBus.emitEvent(DOMAIN_EVENTS.PAYMENT_INTENT_CREATED, {
       orderId: order.id,
       orderNumber: order.orderNumber,
       amount: order.grandTotal,
-      provider: 'upi_qr',
+      provider: 'DIRECT_UPI',
     });
 
     return result;
+  },
+
+  /**
+   * Fetch live payment & order status for an order (verifies customer/admin authorization)
+   */
+  async getOrderPaymentStatus(
+    orderIdOrNumber: string,
+    authCtx?: { user?: any; guestId?: string; phone?: string; trackingToken?: string }
+  ) {
+    const order = await findOrderDocForPayment(orderIdOrNumber);
+    if (!order) {
+      throw new AppError('Order not found.', 404);
+    }
+
+    authorizeOrderForPayment(order, authCtx);
+
+    const payment = await findPaymentRecord({ orderId: order.id, orderNumber: order.orderNumber });
+    const effectivePaymentStatus = payment?.paymentStatus || order.paymentStatus || 'pending';
+
+    return {
+      orderId: order.id,
+      orderNumber: order.orderNumber,
+      orderStatus: order.orderStatus,
+      paymentStatus: effectivePaymentStatus,
+      paymentMethod: payment?.paymentMethod || order.paymentMethod || 'upi',
+      provider: payment?.provider || 'DIRECT_UPI',
+      amount: order.grandTotal,
+      currency: 'INR',
+      transactionReference: payment?.transactionReference || payment?.paymentReference || null,
+      upiUri:
+        effectivePaymentStatus !== 'paid' && order.orderStatus !== 'cancelled'
+          ? payment?.qrUri || null
+          : null,
+      verifiedAt: payment?.verifiedAt || payment?.upiVerifiedAt || null,
+      paymentNotes: payment?.paymentNotes || null,
+      updatedAt: payment?.updatedAt || order.updatedAt,
+    };
   },
 
   /**
@@ -452,20 +519,39 @@ export const paymentsService = {
    * Admin verifies (approves or rejects) manual UPI QR UTR payment
    */
   async verifyManualUpi(
-    payload: { paymentId?: string; orderNumber?: string; approved: boolean; reason?: string },
+    payload: {
+      paymentId?: string;
+      orderId?: string;
+      orderNumber?: string;
+      approved?: boolean;
+      status?: 'paid' | 'failed';
+      reason?: string;
+      bankTransactionRef?: string;
+      upiUtr?: string;
+      paymentNotes?: string;
+    },
     actor = 'Admin'
   ) {
-    const { paymentId, orderNumber, approved, reason } = payload;
+    const { paymentId, orderId, orderNumber, reason, bankTransactionRef, upiUtr, paymentNotes } = payload;
+    const approved =
+      typeof payload.approved === 'boolean'
+        ? payload.approved
+        : payload.status === 'paid'
+        ? true
+        : payload.status === 'failed'
+        ? false
+        : undefined;
+
     if (typeof approved !== 'boolean') {
-      throw new AppError("Boolean field 'approved' is required.", 400);
+      throw new AppError("Boolean field 'approved' (or status 'paid'/'failed') is required.", 400);
     }
 
-    const existingPayment = await findPaymentRecord({ paymentId, orderNumber });
+    const existingPayment = await findPaymentRecord({ paymentId, orderId, orderNumber });
     if (!existingPayment) {
       throw new AppError('Payment record not found.', 404);
     }
 
-    if (existingPayment.paymentStatus === 'paid' && approved) {
+    if (existingPayment.paymentStatus === 'paid') {
       throw new AppError('This UPI payment is already verified and paid.', 400);
     }
     if (existingPayment.paymentStatus === 'refunded') {
@@ -475,31 +561,70 @@ export const paymentsService = {
     const nowDate = new Date();
     const nowIso = nowDate.toISOString();
     const newStatus = approved ? 'paid' : 'failed';
+    const cleanBankRef = typeof bankTransactionRef === 'string' && bankTransactionRef.trim() ? bankTransactionRef.trim() : undefined;
+    const cleanUtr = typeof upiUtr === 'string' && upiUtr.trim() ? upiUtr.trim() : cleanBankRef;
+    const cleanNotes =
+      typeof paymentNotes === 'string' && paymentNotes.trim()
+        ? paymentNotes.trim()
+        : !approved && reason
+        ? String(reason).trim()
+        : undefined;
+
+    const updateSet: Record<string, any> = {
+      paymentStatus: newStatus,
+      upiVerifiedAt: nowDate,
+      upiVerifiedBy: actor,
+      verifiedAt: nowDate,
+      verifiedBy: actor,
+    };
+    if (cleanBankRef) updateSet.bankTransactionRef = cleanBankRef;
+    if (cleanUtr && !existingPayment.upiUtr) updateSet.upiUtr = cleanUtr;
+    if (cleanNotes) updateSet.paymentNotes = cleanNotes;
+
     let resultPayment: any = {
       ...existingPayment,
-      paymentStatus: newStatus,
+      ...updateSet,
       upiVerifiedAt: nowIso,
-      upiVerifiedBy: actor,
+      verifiedAt: nowIso,
     };
 
     if (mongoose.connection.readyState === 1) {
       const dbUpdated = await PaymentModel.findOneAndUpdate(
-        { _id: existingPayment._id || existingPayment.id },
         {
-          $set: {
-            paymentStatus: newStatus,
-            upiVerifiedAt: nowDate,
-            upiVerifiedBy: actor,
-          },
+          _id: existingPayment._id || existingPayment.id,
+          paymentStatus: { $nin: ['paid', 'refunded'] },
         },
+        { $set: updateSet },
         { new: true }
       ).lean();
 
-      if (dbUpdated) {
-        resultPayment = { ...dbUpdated, id: dbUpdated._id ? dbUpdated._id.toString() : dbUpdated.id };
+      if (!dbUpdated) {
+        throw new AppError('Payment has already been verified or cannot be modified.', 409);
       }
 
-      if (!approved) {
+      resultPayment = { ...dbUpdated, id: dbUpdated._id ? dbUpdated._id.toString() : dbUpdated.id };
+
+      if (approved) {
+        await Order.findOneAndUpdate(
+          { orderNumber: existingPayment.orderNumber, paymentStatus: { $ne: 'paid' } },
+          {
+            $set: {
+              paymentStatus: 'paid',
+              orderStatus: 'confirmed',
+            },
+            $push: {
+              statusHistory: {
+                status: 'confirmed',
+                timestamp: nowDate,
+                actor: `Admin Verification (${actor})`,
+                note: cleanBankRef
+                  ? `Direct UPI payment verified against bank ref ${cleanBankRef}.`
+                  : 'Direct UPI payment verified against merchant bank records.',
+              },
+            },
+          }
+        );
+      } else {
         await Order.findOneAndUpdate(
           { orderNumber: existingPayment.orderNumber },
           {
@@ -509,7 +634,7 @@ export const paymentsService = {
                 status: 'pending',
                 timestamp: nowDate,
                 actor,
-                note: `UPI verification rejected: ${reason || 'UTR not reflected in bank account'}.`,
+                note: `UPI verification rejected: ${reason || cleanNotes || 'Transaction not reflected in bank account'}.`,
               },
             },
           }
@@ -530,17 +655,37 @@ export const paymentsService = {
         memPay.paymentStatus = newStatus;
         memPay.upiVerifiedAt = nowIso;
         memPay.upiVerifiedBy = actor;
+        memPay.verifiedAt = nowIso;
+        memPay.verifiedBy = actor;
+        if (cleanBankRef) memPay.bankTransactionRef = cleanBankRef;
+        if (cleanUtr && !memPay.upiUtr) memPay.upiUtr = cleanUtr;
+        if (cleanNotes) memPay.paymentNotes = cleanNotes;
       }
 
       const memOrder = s.orders.find((o) => o.orderNumber === existingPayment.orderNumber);
-      if (memOrder && !approved) {
-        memOrder.paymentStatus = 'failed';
-        memOrder.statusHistory.push({
-          status: memOrder.orderStatus,
-          timestamp: nowIso,
-          actor,
-          note: `UPI verification rejected: ${reason || 'UTR not reflected in bank account'}.`,
-        });
+      if (memOrder) {
+        if (approved) {
+          memOrder.paymentStatus = 'paid';
+          if (memOrder.orderStatus === 'pending') {
+            memOrder.orderStatus = 'confirmed';
+          }
+          memOrder.statusHistory.push({
+            status: memOrder.orderStatus,
+            timestamp: nowIso,
+            actor: `Admin Verification (${actor})`,
+            note: cleanBankRef
+              ? `Direct UPI payment verified against bank ref ${cleanBankRef}.`
+              : 'Direct UPI payment verified against merchant bank records.',
+          });
+        } else {
+          memOrder.paymentStatus = 'failed';
+          memOrder.statusHistory.push({
+            status: memOrder.orderStatus,
+            timestamp: nowIso,
+            actor,
+            note: `UPI verification rejected: ${reason || cleanNotes || 'Transaction not reflected in bank account'}.`,
+          });
+        }
       }
 
       const memInv = s.invoices.find((i) => i.orderNumber === existingPayment.orderNumber);
