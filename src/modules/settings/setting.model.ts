@@ -19,6 +19,9 @@ export interface ISettingDocument extends mongoose.Document {
   minOrderValue: number;
   orderAcceptanceEnabled: boolean;
   tableReservationEnabled: boolean;
+  scheduledClosureEnabled?: boolean;
+  scheduledClosureDate?: string;
+  scheduledClosureReason?: string;
   invoicePrefix: string;
   zomatoRating: string;
   socialInstagram: string;
@@ -65,6 +68,9 @@ const settingSchema = new Schema<ISettingDocument>(
     minOrderValue: { type: Number, default: 299 },
     orderAcceptanceEnabled: { type: Boolean, default: true },
     tableReservationEnabled: { type: Boolean, default: true },
+    scheduledClosureEnabled: { type: Boolean, default: false },
+    scheduledClosureDate: { type: String, default: '' },
+    scheduledClosureReason: { type: String, default: '' },
     invoicePrefix: { type: String, default: 'HST-INV' },
     zomatoRating: { type: String, default: '4.8' },
     socialInstagram: { type: String, default: 'https://instagram.com/hestiiarestaurant' },
