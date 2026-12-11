@@ -23,6 +23,9 @@ const ALLOWED_SETTING_KEYS = [
   'minOrderValue',
   'orderAcceptanceEnabled',
   'tableReservationEnabled',
+  'scheduledClosureEnabled',
+  'scheduledClosureDate',
+  'scheduledClosureReason',
   'zomatoRating',
   'socialInstagram',
   'socialFacebook',
@@ -47,6 +50,9 @@ export const settingsService = {
       minOrderValue: s.minOrderValue,
       orderAcceptanceEnabled: s.orderAcceptanceEnabled,
       tableReservationEnabled: s.tableReservationEnabled,
+      scheduledClosureEnabled: Boolean(s.scheduledClosureEnabled),
+      scheduledClosureDate: s.scheduledClosureDate || '',
+      scheduledClosureReason: s.scheduledClosureReason || '',
       zomatoRating: s.zomatoRating,
       socialInstagram: s.socialInstagram,
       socialFacebook: s.socialFacebook,
@@ -87,6 +93,15 @@ export const settingsService = {
     }
     if (cleanUpdates.tableReservationEnabled !== undefined) {
       cleanUpdates.tableReservationEnabled = Boolean(cleanUpdates.tableReservationEnabled);
+    }
+    if (cleanUpdates.scheduledClosureEnabled !== undefined) {
+      cleanUpdates.scheduledClosureEnabled = Boolean(cleanUpdates.scheduledClosureEnabled);
+    }
+    if (cleanUpdates.scheduledClosureDate !== undefined) {
+      cleanUpdates.scheduledClosureDate = String(cleanUpdates.scheduledClosureDate || '').trim();
+    }
+    if (cleanUpdates.scheduledClosureReason !== undefined) {
+      cleanUpdates.scheduledClosureReason = String(cleanUpdates.scheduledClosureReason || '').trim();
     }
 
     let updatedSettings: any = null;
