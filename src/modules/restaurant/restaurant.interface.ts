@@ -17,6 +17,9 @@ export interface RestaurantDetails {
   minOrderValue: number;
   orderAcceptanceEnabled: boolean;
   tableReservationEnabled: boolean;
+  scheduledClosureEnabled?: boolean;
+  scheduledClosureDate?: string;
+  scheduledClosureReason?: string;
   invoicePrefix: string;
   zomatoRating: string;
   socialInstagram: string;
@@ -43,6 +46,9 @@ export interface RestaurantPublicProfile {
   minOrderValue: number;
   orderAcceptanceEnabled: boolean;
   tableReservationEnabled: boolean;
+  scheduledClosureEnabled?: boolean;
+  scheduledClosureDate?: string;
+  scheduledClosureReason?: string;
   zomatoRating: string;
   socialInstagram: string;
   socialFacebook: string;
@@ -54,6 +60,10 @@ export interface RestaurantOperationalStatus {
   tableReservationEnabled: boolean;
   isOnlineOrderingAvailable: boolean;
   isTableReservationAvailable: boolean;
+  isScheduledClosed?: boolean;
+  scheduledClosureEnabled?: boolean;
+  scheduledClosureDate?: string;
+  scheduledClosureReason?: string;
   openingHours: string;
   timezone: string;
   currentTime: string;
@@ -79,6 +89,9 @@ export interface RestaurantUpdatePayload {
   minOrderValue?: number;
   orderAcceptanceEnabled?: boolean;
   tableReservationEnabled?: boolean;
+  scheduledClosureEnabled?: boolean;
+  scheduledClosureDate?: string;
+  scheduledClosureReason?: string;
   invoicePrefix?: string;
   zomatoRating?: string;
   socialInstagram?: string;

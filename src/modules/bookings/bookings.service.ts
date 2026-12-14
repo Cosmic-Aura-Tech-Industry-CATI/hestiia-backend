@@ -6,6 +6,7 @@ import { db } from '../../shared/config/store.js';
 import { AppError } from '../../shared/utils/appError.js';
 import { escapeRegex } from '../../shared/utils/index.js';
 import { notificationsService } from '../notifications/notifications.service.js';
+import { restaurantService } from '../restaurant/restaurant.service.js';
 import { generateOrderAccessToken, verifyOrderAccessToken } from '../../sockets/socketServer.js';
 import type { CreateBookingDTO, UpdateBookingStatusDTO, BookingConfirmationDTO } from './bookings.dto.js';
 
@@ -94,6 +95,15 @@ export const bookingsService = {
 
     if (!name || !phone || !date || !time) {
       throw new AppError('Name, phone number, date, and preferred time slot are required.', 400);
+    }
+
+    const liveSettings = await restaurantService.getInfo();
+    if (!liveSettings.tableReservationEnabled) {
+      throw new AppError('Table reservations are currently paused. Please call our front desk directly.', 403);
+    }
+    const closureCheck = restaurantService.isClosedForScheduledDate(liveSettings, date);
+    if (closureCheck.closed) {
+      throw new AppError(closureCheck.message, 403);
     }
 
     // Auto-generate unique booking reference
