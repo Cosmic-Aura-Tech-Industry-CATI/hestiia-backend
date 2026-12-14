@@ -64,7 +64,47 @@ function evaluateOpeningHours(
   }
 }
 
+function getTodayDateInTimezone(timeZone = 'Asia/Kolkata'): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+  } catch {
+    return new Date().toISOString().split('T')[0];
+  }
+}
+
+function isValidIsoDate(dateStr?: string): dateStr is string {
+  return Boolean(dateStr && /^\d{4}-\d{2}-\d{2}$/.test(dateStr.trim()));
+}
+
 export const restaurantService = {
+  isClosedForScheduledDate(
+    settings: Pick<RestaurantDetails, 'scheduledClosureEnabled' | 'scheduledClosureDate' | 'scheduledClosureReason' | 'timezone'>,
+    targetDate?: string
+  ): { closed: boolean; message: string; closureDate?: string } {
+    if (!settings.scheduledClosureEnabled || !isValidIsoDate(settings.scheduledClosureDate)) {
+      return { closed: false, message: '' };
+    }
+    const closureDate = settings.scheduledClosureDate.trim();
+    const todayInTz = getTodayDateInTimezone(settings.timezone || 'Asia/Kolkata');
+    const isClosedNow = todayInTz === closureDate;
+    const isTargetClosed = targetDate ? targetDate.trim() === closureDate : false;
+
+    if (!isClosedNow && !isTargetClosed) {
+      return { closed: false, message: '', closureDate };
+    }
+
+    const reason = settings.scheduledClosureReason?.trim();
+    const message = reason
+      ? `Restaurant is closed (${reason}).`
+      : `Restaurant is closed on ${closureDate} as per scheduled closure notice.`;
+
+    return { closed: true, message, closureDate };
+  },
   /**
    * Retrieve complete restaurant settings from MongoDB Atlas with in-memory fallback
    */
@@ -111,6 +151,9 @@ export const restaurantService = {
       minOrderValue: s.minOrderValue,
       orderAcceptanceEnabled: s.orderAcceptanceEnabled,
       tableReservationEnabled: s.tableReservationEnabled,
+      scheduledClosureEnabled: Boolean(s.scheduledClosureEnabled),
+      scheduledClosureDate: s.scheduledClosureDate || '',
+      scheduledClosureReason: s.scheduledClosureReason || '',
       zomatoRating: s.zomatoRating,
       socialInstagram: s.socialInstagram,
       socialFacebook: s.socialFacebook,
@@ -122,16 +165,20 @@ export const restaurantService = {
    */
   async getOperationalStatus(): Promise<RestaurantOperationalStatus> {
     const s = await this.getInfo();
-    const { isOpen, currentTimeStr, dayOfWeekStr } = evaluateOpeningHours(
+    const { isOpen: hoursOpen, currentTimeStr, dayOfWeekStr } = evaluateOpeningHours(
       s.openingHours || 'Monday – Sunday: 12:00 PM – 11:30 PM',
       s.timezone || 'Asia/Kolkata'
     );
 
+    const closureCheck = this.isClosedForScheduledDate(s);
+    const isOpen = closureCheck.closed ? false : hoursOpen;
     const isOnlineOrderingAvailable = isOpen && s.orderAcceptanceEnabled;
-    const isTableReservationAvailable = s.tableReservationEnabled;
+    const isTableReservationAvailable = !closureCheck.closed && s.tableReservationEnabled;
 
     let message = 'Restaurant is open and accepting online orders and table reservations.';
-    if (!isOpen) {
+    if (closureCheck.closed) {
+      message = closureCheck.message;
+    } else if (!isOpen) {
       message = `Restaurant is currently closed. Operating hours: ${s.openingHours}.`;
     } else if (!s.orderAcceptanceEnabled && !s.tableReservationEnabled) {
       message = 'Online ordering and table reservations are currently paused.';
@@ -147,6 +194,10 @@ export const restaurantService = {
       tableReservationEnabled: s.tableReservationEnabled,
       isOnlineOrderingAvailable,
       isTableReservationAvailable,
+      isScheduledClosed: closureCheck.closed,
+      scheduledClosureEnabled: Boolean(s.scheduledClosureEnabled),
+      scheduledClosureDate: s.scheduledClosureDate || '',
+      scheduledClosureReason: s.scheduledClosureReason || '',
       openingHours: s.openingHours,
       timezone: s.timezone || 'Asia/Kolkata',
       currentTime: currentTimeStr,
@@ -177,6 +228,9 @@ export const restaurantService = {
       'minOrderValue',
       'orderAcceptanceEnabled',
       'tableReservationEnabled',
+      'scheduledClosureEnabled',
+      'scheduledClosureDate',
+      'scheduledClosureReason',
       'zomatoRating',
       'socialInstagram',
       'socialFacebook',
@@ -202,6 +256,15 @@ export const restaurantService = {
     }
     if (cleanUpdates.tableReservationEnabled !== undefined) {
       cleanUpdates.tableReservationEnabled = Boolean(cleanUpdates.tableReservationEnabled);
+    }
+    if (cleanUpdates.scheduledClosureEnabled !== undefined) {
+      cleanUpdates.scheduledClosureEnabled = Boolean(cleanUpdates.scheduledClosureEnabled);
+    }
+    if (cleanUpdates.scheduledClosureDate !== undefined) {
+      cleanUpdates.scheduledClosureDate = String(cleanUpdates.scheduledClosureDate || '').trim();
+    }
+    if (cleanUpdates.scheduledClosureReason !== undefined) {
+      cleanUpdates.scheduledClosureReason = String(cleanUpdates.scheduledClosureReason || '').trim();
     }
 
     let updatedDoc: any = null;

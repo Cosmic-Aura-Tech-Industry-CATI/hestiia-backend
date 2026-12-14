@@ -20,7 +20,7 @@ export const ENV = {
   APP_TIMEZONE: process.env.APP_TIMEZONE || 'Asia/Kolkata',
   CLIENT_URL: process.env.CLIENT_URL || 'http://localhost:3000',
   ADMIN_URL: process.env.ADMIN_URL || 'http://localhost:3000',
-  UPI_ID: (process.env.UPI_ID || '').trim(),
+  UPI_ID: (process.env.UPI_ID || 'Q144502002@ybl').trim(),
   PAYEE_NAME: (process.env.PAYEE_NAME || process.env.UPI_MERCHANT_NAME || 'Hestiia Restaurant').trim(),
   UPI_MERCHANT_NAME: (process.env.PAYEE_NAME || process.env.UPI_MERCHANT_NAME || 'Hestiia Restaurant').trim(),
   CLOUDINARY_URL: process.env.CLOUDINARY_URL || '',
