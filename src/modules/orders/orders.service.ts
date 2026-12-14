@@ -296,6 +296,11 @@ export const ordersService = {
       throw new AppError('We are currently not accepting new online orders. Please call our front desk directly.', 403);
     }
 
+    const closureCheck = restaurantService.isClosedForScheduledDate(liveSettings);
+    if (closureCheck.closed) {
+      throw new AppError(closureCheck.message, 403);
+    }
+
     // 2. Strict Menu Verification & Integer Paise Snapshot
     const verifiedItems: IOrderItem[] = [];
     let calculatedSubtotalPaise = 0;
@@ -413,11 +418,13 @@ export const ordersService = {
 
     // Auto-generate unique order number atomically via MongoDB Counter collection (or in-memory fallback)
     const currentYear = new Date().getFullYear();
+    const shortYear = String(currentYear).slice(-2);
     const sequence = isMongoConnected
-      ? await Counter.getNextSequence(`order_number_${currentYear}`, 1001)
-      : 1001 + (db.getState().orders.length || 0);
-    const orderNumber = `HST-${currentYear}-${sequence}`;
-    const invoiceNumber = `HST-INV-${sequence}`;
+      ? await Counter.getNextSequence(`order_number_hst_${shortYear}`, 1)
+      : 1 + (db.getState().orders.length || 0);
+    const paddedSequence = String(sequence).padStart(3, '0');
+    const orderNumber = `HST-${shortYear}-${paddedSequence}`;
+    const invoiceNumber = `HST-INV-${paddedSequence}`;
     const now = new Date();
     const initialPaymentStatus = 'pending' as const;
     const guestId = ctx?.guestId || (data.guestId ? String(data.guestId) : undefined);
