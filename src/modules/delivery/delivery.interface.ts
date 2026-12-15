@@ -48,6 +48,20 @@ export interface IDeliveryAssignmentDocument extends IDeliveryAssignment, Docume
   id: string;
 }
 
+export interface IDeliveryRider {
+  id?: string;
+  name: string;
+  phone: string;
+  vehicleNumber?: string;
+  isActive?: boolean;
+  createdAt?: Date | string;
+  updatedAt?: Date | string;
+}
+
+export interface IDeliveryRiderDocument extends Omit<IDeliveryRider, 'id'>, Document {
+  id: string;
+}
+
 export interface ServiceabilityCheckResult {
   serviceable: boolean;
   pincode: string;

@@ -1,7 +1,7 @@
 import mongoose, { Schema, Model } from 'mongoose';
-import { IDeliveryAssignmentDocument } from './delivery.interface.js';
+import { IDeliveryAssignmentDocument, IDeliveryRiderDocument } from './delivery.interface.js';
 
-export type { IDeliveryAssignmentDocument } from './delivery.interface.js';
+export type { IDeliveryAssignmentDocument, IDeliveryRiderDocument } from './delivery.interface.js';
 
 export interface IDeliveryAssignmentModel extends Model<IDeliveryAssignmentDocument> {}
 
@@ -100,6 +100,55 @@ export const DeliveryAssignment =
   mongoose.model<IDeliveryAssignmentDocument, IDeliveryAssignmentModel>(
     'DeliveryAssignment',
     deliveryAssignmentSchema
+  );
+
+export interface IDeliveryRiderModel extends Model<IDeliveryRiderDocument> {}
+
+const deliveryRiderSchema = new Schema<IDeliveryRiderDocument>(
+  {
+    name: {
+      type: String,
+      required: [true, 'Rider name is required'],
+      trim: true,
+      maxlength: [100, 'Rider name cannot exceed 100 characters'],
+    },
+    phone: {
+      type: String,
+      required: [true, 'Rider phone is required'],
+      trim: true,
+      unique: true,
+    },
+    vehicleNumber: {
+      type: String,
+      trim: true,
+      uppercase: true,
+      default: '',
+    },
+    isActive: {
+      type: Boolean,
+      default: true,
+    },
+  },
+  {
+    timestamps: true,
+    toJSON: {
+      virtuals: true,
+      transform: (_doc, ret: any) => {
+        ret.id = ret._id ? ret._id.toString() : ret.id;
+        delete ret.__v;
+        return ret;
+      },
+    },
+  }
+);
+
+deliveryRiderSchema.index({ createdAt: -1 });
+
+export const DeliveryRider =
+  (mongoose.models.DeliveryRider as IDeliveryRiderModel) ||
+  mongoose.model<IDeliveryRiderDocument, IDeliveryRiderModel>(
+    'DeliveryRider',
+    deliveryRiderSchema
   );
 
 export default DeliveryAssignment;
