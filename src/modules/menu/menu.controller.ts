@@ -46,7 +46,8 @@ export const toggleAvailability = catchAsync(async (req: AuthenticatedRequest, r
 });
 
 export const deleteDish = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
-  const result = await menuService.deleteDish(String(req.params.id), req.user?.username);
+  const force = req.query.force === 'true' || req.body?.force === true;
+  const result = await menuService.deleteDish(String(req.params.id), req.user?.username, force);
   res.status(200).json({
     success: true,
     ...result,

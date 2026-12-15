@@ -9,6 +9,8 @@ export interface IFoodItem {
   description: string;
   fullDescription?: string;
   price: number;
+  fullPrice?: number;
+  halfPrice?: number;
   compareAtPrice?: number;
   image: string;
   isVeg: boolean;
@@ -30,6 +32,8 @@ export interface IFoodItemDocument extends Document {
   description: string;
   fullDescription?: string;
   price: number;
+  fullPrice?: number;
+  halfPrice?: number;
   compareAtPrice?: number;
   image: string;
   isVeg: boolean;
