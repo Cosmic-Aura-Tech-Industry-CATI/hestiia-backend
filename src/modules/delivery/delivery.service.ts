@@ -1,6 +1,6 @@
 import mongoose from 'mongoose';
 import crypto from 'crypto';
-import { DeliveryAssignment, type IDeliveryAssignmentDocument } from './delivery.model.js';
+import { DeliveryAssignment, DeliveryRider, type IDeliveryAssignmentDocument } from './delivery.model.js';
 import { Order } from '../orders/order.model.js';
 import { authorizeOrderAccess, type OrderAccessContext } from '../orders/orders.service.js';
 import { Setting } from '../settings/setting.model.js';
@@ -12,6 +12,7 @@ import { BadRequestError, NotFoundError } from '../../shared/errors/index.js';
 import type {
   IDeliveryZone,
   IDeliveryAssignment,
+  IDeliveryRider,
   DeliveryTrackingStatus,
   ServiceabilityCheckResult,
 } from './delivery.interface.js';
@@ -48,6 +49,7 @@ let deliveryZones: IDeliveryZone[] = [
 ];
 
 const fallbackDeliveriesStore: IDeliveryAssignment[] = [];
+const fallbackRidersStore: IDeliveryRider[] = [];
 
 export const deliveryService = {
   /**
@@ -684,6 +686,110 @@ export const deliveryService = {
     await cache.del('delivery_zones_list');
     await cache.del('restaurant_settings_doc');
     return deliveryZones;
+  },
+
+  /**
+   * List saved delivery riders
+   */
+  async getRiders(): Promise<IDeliveryRider[]> {
+    if (mongoose.connection.readyState === 1) {
+      const docs = await DeliveryRider.find({}).sort({ createdAt: -1 }).lean();
+      return docs.map((doc: any) => ({
+        id: doc._id ? String(doc._id) : doc.id,
+        name: doc.name,
+        phone: doc.phone,
+        vehicleNumber: doc.vehicleNumber || '',
+        isActive: doc.isActive ?? true,
+        createdAt: doc.createdAt,
+        updatedAt: doc.updatedAt,
+      }));
+    }
+    return [...fallbackRidersStore];
+  },
+
+  /**
+   * Save a delivery rider to the backend roster
+   */
+  async createRider(riderData: {
+    name: string;
+    phone: string;
+    vehicleNumber?: string;
+  }): Promise<IDeliveryRider> {
+    const name = String(riderData?.name || '').trim();
+    const phone = String(riderData?.phone || '').trim();
+    const vehicleNumber = String(riderData?.vehicleNumber || '').trim().toUpperCase();
+
+    if (!name) {
+      throw new BadRequestError('Rider name is required');
+    }
+    if (!phone) {
+      throw new BadRequestError('Rider phone is required');
+    }
+
+    if (mongoose.connection.readyState === 1) {
+      const existing = await DeliveryRider.findOne({ phone }).lean();
+      if (existing) {
+        throw new BadRequestError(`A rider with phone ${phone} already exists.`);
+      }
+      const created = await DeliveryRider.create({
+        name,
+        phone,
+        vehicleNumber,
+        isActive: true,
+      });
+      return {
+        id: String(created._id),
+        name: created.name,
+        phone: created.phone,
+        vehicleNumber: created.vehicleNumber || '',
+        isActive: created.isActive,
+        createdAt: created.createdAt,
+        updatedAt: created.updatedAt,
+      };
+    }
+
+    if (fallbackRidersStore.some((r) => r.phone === phone)) {
+      throw new BadRequestError(`A rider with phone ${phone} already exists.`);
+    }
+    const newRider: IDeliveryRider = {
+      id: `rider_${Date.now()}`,
+      name,
+      phone,
+      vehicleNumber,
+      isActive: true,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    fallbackRidersStore.unshift(newRider);
+    return newRider;
+  },
+
+  /**
+   * Remove a delivery rider from the backend roster
+   */
+  async deleteRider(id: string): Promise<{ id: string }> {
+    const cleanId = String(id || '').trim();
+    if (!cleanId) {
+      throw new BadRequestError('Rider ID is required');
+    }
+
+    if (mongoose.connection.readyState === 1) {
+      if (!mongoose.Types.ObjectId.isValid(cleanId)) {
+        throw new NotFoundError('Delivery rider not found');
+      }
+      const deleted = await DeliveryRider.findByIdAndDelete(cleanId).lean();
+      if (!deleted) {
+        throw new NotFoundError('Delivery rider not found');
+      }
+      return { id: cleanId };
+    }
+
+    const idx = fallbackRidersStore.findIndex((r) => r.id === cleanId);
+    if (idx === -1) {
+      throw new NotFoundError('Delivery rider not found');
+    }
+    fallbackRidersStore.splice(idx, 1);
+    return { id: cleanId };
   },
 
   /**

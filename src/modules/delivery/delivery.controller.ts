@@ -79,3 +79,19 @@ export const getStatus = catchAsync(async (_req: Request, res: Response) => {
   const status = await deliveryService.getStatus();
   sendSuccess(res, status);
 });
+
+export const getRiders = catchAsync(async (_req: Request, res: Response) => {
+  const riders = await deliveryService.getRiders();
+  sendSuccess(res, { riders });
+});
+
+export const createRider = catchAsync(async (req: Request, res: Response) => {
+  const rider = await deliveryService.createRider(req.body);
+  sendCreated(res, { rider }, 'Delivery rider saved successfully');
+});
+
+export const deleteRider = catchAsync(async (req: Request, res: Response) => {
+  const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+  const result = await deliveryService.deleteRider(id);
+  sendSuccess(res, result, 200, 'Delivery rider removed successfully');
+});
