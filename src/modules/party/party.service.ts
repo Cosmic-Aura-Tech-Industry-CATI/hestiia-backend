@@ -3,6 +3,7 @@ import { PartyInquiry, type IPartyInquiryDocument } from './party.model.js';
 import { db } from '../../shared/config/store.js';
 import { AppError } from '../../shared/utils/appError.js';
 import { notificationsService } from '../notifications/notifications.service.js';
+import { restaurantService } from '../restaurant/restaurant.service.js';
 import { escapeRegex } from '../../shared/utils/index.js';
 
 const VALID_STATUSES = ['new', 'contacted', 'quoted', 'confirmed', 'cancelled'] as const;
@@ -55,6 +56,12 @@ export const partyService = {
 
     if (!customerName || !phone || !preferredDate || !guestCount) {
       throw new AppError('Name, phone, preferred event date, and estimated guest count are required.', 400);
+    }
+
+    const liveSettings = await restaurantService.getInfo();
+    const closureCheck = restaurantService.isClosedForScheduledDate(liveSettings, String(preferredDate));
+    if (closureCheck.closed) {
+      throw new AppError(closureCheck.message, 403);
     }
 
     const cleanEventType = VALID_EVENT_TYPES.includes(eventType) ? eventType : 'other';

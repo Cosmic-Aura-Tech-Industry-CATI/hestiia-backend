@@ -274,8 +274,11 @@ export const bookingsService = {
     const skip = (pageNum - 1) * limitNum;
 
     const [total, bookings] = await Promise.all([
-      Booking.countDocuments(filter),
+      Object.keys(filter).length === 0
+        ? Booking.estimatedDocumentCount()
+        : Booking.countDocuments(filter),
       Booking.find(filter)
+        .select('-__v')
         .sort({ createdAt: -1 })
         .skip(skip)
         .limit(limitNum)
