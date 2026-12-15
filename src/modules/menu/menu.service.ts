@@ -205,8 +205,11 @@ export const menuService = {
     const skip = (pageNum - 1) * limitNum;
 
     const [total, dishes] = await Promise.all([
-      MenuItem.countDocuments(filter),
+      Object.keys(filter).length === 0
+        ? MenuItem.estimatedDocumentCount()
+        : MenuItem.countDocuments(filter),
       MenuItem.find(filter)
+        .select('-__v')
         .sort({ displayOrder: 1, createdAt: 1 })
         .skip(skip)
         .limit(limitNum)

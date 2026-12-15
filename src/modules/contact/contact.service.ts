@@ -3,6 +3,7 @@ import { Contact, type IContactDocument } from './contact.model.js';
 import type { IContactInquiry, ContactStatus, ContactFilterQuery } from './contact.interface.js';
 import { BadRequestError, NotFoundError } from '../../shared/errors/index.js';
 import { notificationsService } from '../notifications/notifications.service.js';
+import { restaurantService } from '../restaurant/restaurant.service.js';
 import { escapeRegex } from '../../shared/utils/index.js';
 
 export interface ContactStoreItem {
@@ -72,6 +73,12 @@ export const contactService = {
     }
     if (message.length > 2000) {
       throw new BadRequestError('Message exceeds maximum limit of 2000 characters');
+    }
+
+    const liveSettings = await restaurantService.getInfo();
+    const closureCheck = restaurantService.isClosedForScheduledDate(liveSettings);
+    if (closureCheck.closed) {
+      throw new BadRequestError(closureCheck.message);
     }
 
     const payload: Partial<IContactInquiry> = {

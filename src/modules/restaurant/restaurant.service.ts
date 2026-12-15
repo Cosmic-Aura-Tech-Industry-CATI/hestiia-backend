@@ -99,8 +99,12 @@ export const restaurantService = {
     }
 
     const reason = settings.scheduledClosureReason?.trim();
-    const message = reason
-      ? `Restaurant is closed (${reason}).`
+    const message = isClosedNow
+      ? reason
+        ? `Today the restaurant is closed (${reason}).`
+        : `Today the restaurant is closed (${closureDate}).`
+      : reason
+      ? `Restaurant is closed on ${closureDate} (${reason}).`
       : `Restaurant is closed on ${closureDate} as per scheduled closure notice.`;
 
     return { closed: true, message, closureDate };

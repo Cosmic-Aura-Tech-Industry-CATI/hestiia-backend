@@ -724,8 +724,11 @@ export const ordersService = {
     const skip = (pageNum - 1) * limitNum;
 
     const [total, orders] = await Promise.all([
-      Order.countDocuments(filter),
+      Object.keys(filter).length === 0
+        ? Order.estimatedDocumentCount()
+        : Order.countDocuments(filter),
       Order.find(filter)
+        .select('-guestId -idempotencyKey -__v')
         .sort({ createdAt: -1 })
         .skip(skip)
         .limit(limitNum)

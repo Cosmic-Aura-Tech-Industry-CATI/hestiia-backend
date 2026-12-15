@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import { db } from '../../shared/config/db.js';
+import { cache } from '../../config/redis.js';
 import { Customer } from '../customers/customer.model.js';
 import { MenuItem } from '../menu/menu.model.js';
 import { Order } from '../orders/order.model.js';
@@ -27,10 +28,16 @@ export const dashboardService = {
     const istNow = getIstDateParts(new Date());
     const today = `${istNow.year}-${String(istNow.month + 1).padStart(2, '0')}-${String(istNow.day).padStart(2, '0')}`;
 
-    // 1. Direct MongoDB Atlas Aggregation
+    // 1. Direct MongoDB Atlas Aggregation (with 15s short-TTL cache)
     if (mongoose.connection.readyState === 1) {
       try {
+        const cachedOverview = await cache.get('dashboard_overview_v1');
+        if (cachedOverview) {
+          return cachedOverview as unknown as DashboardOverviewResponse;
+        }
+
         const startOfToday = getIstDayBounds(istNow.year, istNow.month, istNow.day).start;
+        const salesTrendStart = getIstDayBounds(istNow.year, istNow.month, istNow.day - 6).start;
         const popularCutoff = getIstDayBounds(istNow.year, istNow.month, istNow.day - 30).start;
 
         const [
@@ -80,13 +87,25 @@ export const dashboardService = {
                     },
                   },
                 ],
+                salesTrend7d: [
+                  { $match: { createdAt: { $gte: salesTrendStart } } },
+                  {
+                    $group: {
+                      _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt', timezone: ANALYTICS_TIMEZONE } },
+                      orders: { $sum: 1 },
+                      revenue: {
+                        $sum: { $cond: [{ $eq: ['$paymentStatus', 'paid'] }, '$grandTotal', 0] },
+                      },
+                    },
+                  },
+                ],
               },
             },
           ]),
-          Order.find().select('-guestId -idempotencyKey -__v').sort({ createdAt: -1 }).limit(5).lean(),
+          Order.find().select('-guestId -idempotencyKey -__v -statusHistory').sort({ createdAt: -1 }).limit(5).lean(),
           Booking.find().select('-__v').sort({ createdAt: -1 }).limit(4).lean(),
-          Customer.countDocuments().catch(() => state.customers.length),
-          MenuItem.countDocuments().catch(() => state.dishes.length),
+          Customer.estimatedDocumentCount().catch(() => state.customers.length),
+          MenuItem.estimatedDocumentCount().catch(() => state.dishes.length),
           MenuItem.countDocuments({ available: false }).catch(() => 0),
           PartyInquiry.countDocuments({ status: { $in: ['new', 'contacted'] } }).catch(() => 0),
           Booking.countDocuments({ status: { $in: ['new', 'contacted'] } }).catch(() => 0),
@@ -150,10 +169,28 @@ export const dashboardService = {
           { name: 'Cancelled', count: statusMap['cancelled'] || 0, color: '#EF4444' },
         ];
 
-        // 7-day sales trend
-        const salesTrend = await this.getSalesTrend(7);
+        // 7-day sales trend computed from the same Order.$facet
+        const trendMap: Record<string, { date: string; revenue: number; orders: number }> = {};
+        for (let i = 6; i >= 0; i--) {
+          const { start } = getIstDayBounds(istNow.year, istNow.month, istNow.day - i);
+          const dayParts = getIstDateParts(start);
+          const dateStr = `${dayParts.year}-${String(dayParts.month + 1).padStart(2, '0')}-${String(dayParts.day).padStart(2, '0')}`;
+          const displayStr = start.toLocaleDateString('en-US', {
+            month: 'short',
+            day: 'numeric',
+            timeZone: ANALYTICS_TIMEZONE,
+          });
+          trendMap[dateStr] = { date: displayStr, revenue: 0, orders: 0 };
+        }
+        (facet.salesTrend7d || []).forEach((s: any) => {
+          if (trendMap[s._id]) {
+            trendMap[s._id].orders = s.orders || 0;
+            trendMap[s._id].revenue = s.revenue || 0;
+          }
+        });
+        const salesTrend = Object.values(trendMap);
 
-        return {
+        const overviewPayload: DashboardOverviewResponse = {
           metrics: {
             todayOrdersCount,
             pendingOrdersCount,
@@ -175,6 +212,9 @@ export const dashboardService = {
           recentOrders: recentOrdersDocs,
           recentBookings: recentBookingsDocs,
         };
+
+        await cache.set('dashboard_overview_v1', overviewPayload, 15).catch(() => {});
+        return overviewPayload;
       } catch (err: any) {
         console.warn(
           `[Dashboard] Atlas aggregation failed, falling back to local store: ${err?.message}`
@@ -435,8 +475,9 @@ export const dashboardService = {
     if (mongoose.connection.readyState === 1) {
       try {
         const orders = await Order.find({ orderStatus: { $in: activeStatuses } })
-          .select('-guestId -idempotencyKey -__v')
+          .select('-guestId -idempotencyKey -__v -statusHistory')
           .sort({ createdAt: 1 })
+          .limit(100)
           .lean();
 
         const now = Date.now();

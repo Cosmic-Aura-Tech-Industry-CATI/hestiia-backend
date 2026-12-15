@@ -79,8 +79,11 @@ export const customersService = {
     const skip = (pageNum - 1) * limitNum;
 
     const [total, docs] = await Promise.all([
-      Customer.countDocuments(filter),
+      Object.keys(filter).length === 0
+        ? Customer.estimatedDocumentCount()
+        : Customer.countDocuments(filter),
       Customer.find(filter)
+        .select('-__v')
         .sort(sortOptions)
         .skip(skip)
         .limit(limitNum)

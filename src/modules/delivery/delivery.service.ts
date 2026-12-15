@@ -517,36 +517,46 @@ export const deliveryService = {
     const limit = Math.max(1, Math.min(100, Number(query.limit) || 20));
     const skip = (page - 1) * limit;
 
+    const searchTerm = query.search ? String(query.search).trim() : '';
+
     if (mongoose.connection.readyState === 1) {
       try {
         const filter: any = {};
         if (query.status) filter.trackingStatus = query.status;
         if (query.riderPhone) filter.riderPhone = query.riderPhone;
+        if (searchTerm) {
+          const escaped = searchTerm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          filter.$or = [
+            { orderNumber: { $regex: escaped, $options: 'i' } },
+            { riderName: { $regex: escaped, $options: 'i' } },
+            { riderPhone: { $regex: escaped, $options: 'i' } },
+            { customerName: { $regex: escaped, $options: 'i' } },
+            { destinationAddress: { $regex: escaped, $options: 'i' } },
+          ];
+        }
 
-        const [facetResult] = await DeliveryAssignment.aggregate([
-          {
-            $facet: {
-              deliveries: [
-                { $match: filter },
-                { $sort: { createdAt: -1 } },
-                { $skip: skip },
-                { $limit: limit },
-                { $project: { otp: 0, __v: 0 } },
-              ],
-              filteredCount: [{ $match: filter }, { $count: 'count' }],
-              statusCounts: [{ $group: { _id: '$trackingStatus', count: { $sum: 1 } } }],
-            },
-          },
+        const [rawDeliveries, total, statusCounts] = await Promise.all([
+          DeliveryAssignment.find(filter)
+            .select('-otp -__v')
+            .sort({ createdAt: -1 })
+            .skip(skip)
+            .limit(limit)
+            .lean(),
+          Object.keys(filter).length === 0
+            ? DeliveryAssignment.estimatedDocumentCount()
+            : DeliveryAssignment.countDocuments(filter),
+          DeliveryAssignment.aggregate([
+            { $group: { _id: '$trackingStatus', count: { $sum: 1 } } },
+          ]),
         ]);
 
-        const deliveries = (facetResult?.deliveries || []).map((d: any) => {
+        const deliveries = (rawDeliveries || []).map((d: any) => {
           const { otp: _otp, __v: _v, _id, ...rest } = d || {};
           return { ...rest, id: _id ? String(_id) : rest.id };
         });
-        const total = facetResult?.filteredCount?.[0]?.count ?? 0;
         const countMap: Record<string, number> = {};
         let globalTotal = 0;
-        for (const row of facetResult?.statusCounts || []) {
+        for (const row of statusCounts || []) {
           countMap[row._id] = row.count;
           globalTotal += row.count;
         }
@@ -575,6 +585,17 @@ export const deliveryService = {
     // In-memory fallback
     let items = [...fallbackDeliveriesStore];
     if (query.status) items = items.filter((d) => d.trackingStatus === query.status);
+    if (searchTerm) {
+      const q = searchTerm.toLowerCase();
+      items = items.filter(
+        (d) =>
+          d.orderNumber?.toLowerCase().includes(q) ||
+          d.riderName?.toLowerCase().includes(q) ||
+          d.riderPhone?.toLowerCase().includes(q) ||
+          d.customerName?.toLowerCase().includes(q) ||
+          d.destinationAddress?.toLowerCase().includes(q)
+      );
+    }
     const total = items.length;
 
     return {

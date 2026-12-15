@@ -44,6 +44,7 @@ export const settingsService = {
       whatsapp: s.whatsapp,
       email: s.email,
       openingHours: s.openingHours,
+      timezone: s.timezone || 'Asia/Kolkata',
       currencySymbol: s.currencySymbol,
       taxRatePercent: s.taxRatePercent,
       deliveryFee: s.deliveryFee,
