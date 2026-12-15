@@ -406,36 +406,30 @@ export const notificationsService = {
           $and: [baseMatch, buildCategoryMongoMatch(targetCategories)],
         };
 
-        const [facet] = await Notification.aggregate([
-          { $match: filter },
-          {
-            $facet: {
-              notifications: [
-                { $sort: { createdAt: -1 } },
-                { $skip: skipNum },
-                { $limit: limitNum },
-              ],
-              meta: [
-                {
-                  $group: {
-                    _id: null,
-                    total: { $sum: 1 },
-                    unreadCount: { $sum: { $cond: ['$isRead', 0, 1] } },
-                  },
-                },
-              ],
-            },
-          },
-        ]);
+        const unreadMatch = {
+          $and: [
+            { ...baseMatch, isRead: false },
+            buildCategoryMongoMatch(targetCategories),
+          ],
+        };
 
-        const notifications = facet?.notifications || [];
-        const total = facet?.meta?.[0]?.total || 0;
-        const unreadCount = facet?.meta?.[0]?.unreadCount || 0;
+        const [notifications, total, unreadCount] = await Promise.all([
+          Notification.find(filter)
+            .select('-__v')
+            .sort({ createdAt: -1 })
+            .skip(skipNum)
+            .limit(limitNum)
+            .lean(),
+          Notification.countDocuments(filter),
+          isRead !== undefined && String(isRead) === 'false'
+            ? Promise.resolve(-1)
+            : Notification.countDocuments(unreadMatch),
+        ]);
 
         return {
           notifications: notifications.map(formatNotification),
           total,
-          unreadCount,
+          unreadCount: unreadCount === -1 ? total : unreadCount,
         };
       } catch {}
     }

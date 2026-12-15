@@ -86,18 +86,19 @@ export const categoriesService = {
   async getAdminCategories() {
     if (mongoose.connection.readyState === 1) {
       try {
-        const categories = await Category.find()
-          .select('name description displayOrder isActive createdAt updatedAt')
-          .sort({ displayOrder: 1, createdAt: 1 })
-          .lean();
-
-        const dishCounts = await MenuItem.aggregate([
-          {
-            $group: {
-              _id: { $toLower: '$category' },
-              count: { $sum: 1 },
+        const [categories, dishCounts] = await Promise.all([
+          Category.find()
+            .select('name description displayOrder isActive createdAt updatedAt')
+            .sort({ displayOrder: 1, createdAt: 1 })
+            .lean(),
+          MenuItem.aggregate([
+            {
+              $group: {
+                _id: { $toLower: '$category' },
+                count: { $sum: 1 },
+              },
             },
-          },
+          ]),
         ]);
 
         const countMap = new Map<string, number>();
