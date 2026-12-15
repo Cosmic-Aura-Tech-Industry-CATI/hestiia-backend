@@ -20,6 +20,8 @@ export const menuService = {
       description: doc?.description || '',
       fullDescription: doc?.fullDescription || '',
       price: doc?.price ?? 0,
+      fullPrice: doc?.fullPrice ?? doc?.price ?? 0,
+      halfPrice: doc?.halfPrice,
       compareAtPrice: doc?.compareAtPrice,
       image: doc?.image || '/uploads/menu/default-dish.webp',
       isVeg: doc?.isVeg ?? true,
@@ -100,7 +102,7 @@ export const menuService = {
     if (mongoose.connection.readyState === 1) {
       try {
         dishes = await MenuItem.find(filter)
-          .select('name slug category description price compareAtPrice image isVeg isSignature spiceLevel preparationTime ingredients available displayOrder createdAt')
+          .select('name slug category description price fullPrice halfPrice compareAtPrice image isVeg isSignature spiceLevel preparationTime ingredients available displayOrder createdAt')
           .sort({ displayOrder: 1, createdAt: 1 })
           .lean();
       } catch {
@@ -229,6 +231,8 @@ export const menuService = {
       description,
       fullDescription,
       price,
+      fullPrice,
+      halfPrice,
       compareAtPrice,
       image,
       isVeg,
@@ -247,14 +251,27 @@ export const menuService = {
     if (!category || !category.trim()) {
       throw new AppError('Dish category is required.', 400);
     }
-    if (price === undefined || price === null) {
-      throw new AppError('Selling price is required.', 400);
+    const hasFull = fullPrice !== undefined && fullPrice !== null && fullPrice !== '';
+    const hasHalf = halfPrice !== undefined && halfPrice !== null && halfPrice !== '';
+    const hasBase = price !== undefined && price !== null && price !== '';
+
+    if (!hasFull && !hasHalf && !hasBase) {
+      throw new AppError('At least one price (Full Plate or Half Plate) is required.', 400);
     }
 
-    const numericPrice = Number(price);
-    if (isNaN(numericPrice) || numericPrice < 0) {
-      throw new AppError('Selling price must be a non-negative number.', 400);
+    const numericFull = hasFull ? Number(fullPrice) : undefined;
+    const numericHalf = hasHalf ? Number(halfPrice) : undefined;
+    const numericBase = hasBase ? Number(price) : undefined;
+
+    if (
+      (numericFull !== undefined && (isNaN(numericFull) || numericFull < 0)) ||
+      (numericHalf !== undefined && (isNaN(numericHalf) || numericHalf < 0)) ||
+      (numericBase !== undefined && (isNaN(numericBase) || numericBase < 0))
+    ) {
+      throw new AppError('Prices must be non-negative numbers.', 400);
     }
+
+    const numericPrice = numericFull ?? numericHalf ?? numericBase ?? 0;
 
     const cleanName = name.trim();
 
@@ -290,6 +307,8 @@ export const menuService = {
         description: (description || '').trim(),
         fullDescription: (fullDescription || description || '').trim(),
         price: numericPrice,
+        fullPrice: numericFull,
+        halfPrice: numericHalf,
         compareAtPrice: compareAtPrice ? Number(compareAtPrice) : undefined,
         image: image || '/uploads/menu/default-dish.webp',
         isVeg: Boolean(isVeg),
@@ -327,6 +346,8 @@ export const menuService = {
       description,
       fullDescription,
       price,
+      fullPrice,
+      halfPrice,
       compareAtPrice,
       image,
       isVeg,
@@ -364,12 +385,38 @@ export const menuService = {
       updateFields.fullDescription = fullDescription.trim();
     }
 
+    if (fullPrice !== undefined) {
+      if (fullPrice === null || fullPrice === '') {
+        updateFields.fullPrice = undefined;
+      } else {
+        const numFull = Number(fullPrice);
+        if (isNaN(numFull) || numFull < 0) {
+          throw new AppError('Full plate price must be a non-negative number.', 400);
+        }
+        updateFields.fullPrice = numFull;
+      }
+    }
+
+    if (halfPrice !== undefined) {
+      if (halfPrice === null || halfPrice === '') {
+        updateFields.halfPrice = undefined;
+      } else {
+        const numHalf = Number(halfPrice);
+        if (isNaN(numHalf) || numHalf < 0) {
+          throw new AppError('Half plate price must be a non-negative number.', 400);
+        }
+        updateFields.halfPrice = numHalf;
+      }
+    }
+
     if (price !== undefined) {
       const numPrice = Number(price);
       if (isNaN(numPrice) || numPrice < 0) {
         throw new AppError('Selling price must be a non-negative number.', 400);
       }
       updateFields.price = numPrice;
+    } else if (updateFields.fullPrice !== undefined || updateFields.halfPrice !== undefined) {
+      updateFields.price = updateFields.fullPrice ?? updateFields.halfPrice ?? dish.price;
     }
 
     if (compareAtPrice !== undefined) {
@@ -465,7 +512,7 @@ export const menuService = {
   /**
    * 7. Delete / Safe Archive Dish
    */
-  async deleteDish(dishId: string, username = 'admin') {
+  async deleteDish(dishId: string, username = 'admin', force = false) {
     const dish = await this.findDishDoc(dishId);
     if (!dish) {
       throw new AppError('Food item not found.', 404);
@@ -473,25 +520,28 @@ export const menuService = {
 
     // Check if historical orders reference this dish (query MongoDB Atlas directly)
     let hasOrders = false;
-    if (mongoose.connection.readyState === 1) {
-      hasOrders = Boolean(
-        await Order.exists({
-          $or: [
-            { 'items.dishId': dish._id.toString() },
-            ...(dish.slug ? [{ 'items.dishId': dish.slug }] : []),
-          ],
-        })
-      );
-    } else {
-      const orders = db.getState().orders || [];
-      hasOrders = orders.some((o) =>
-        o.items.some((item) => item.dishId === dish._id.toString() || item.dishId === dish.slug)
-      );
+    if (!force) {
+      if (mongoose.connection.readyState === 1) {
+        hasOrders = Boolean(
+          await Order.exists({
+            $or: [
+              { 'items.dishId': dish._id.toString() },
+              ...(dish.slug ? [{ 'items.dishId': dish.slug }] : []),
+            ],
+          })
+        );
+      } else {
+        const orders = db.getState().orders || [];
+        hasOrders = orders.some((o) =>
+          o.items.some((item) => item.dishId === dish._id.toString() || item.dishId === dish.slug)
+        );
+      }
     }
 
-    if (hasOrders) {
+    if (hasOrders && !force) {
+      const archivedName = /^\[Archived\]/i.test(dish.name) ? dish.name : `[Archived] ${dish.name}`;
       await MenuItem.findByIdAndUpdate(dish._id, {
-        $set: { available: false, name: `[Archived] ${dish.name}` },
+        $set: { available: false, name: archivedName },
       });
 
       db.logAudit('ARCHIVE_FOOD_ITEM', username, `Archived dish with historical orders: ${dish.name}`);

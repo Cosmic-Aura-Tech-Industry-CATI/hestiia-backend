@@ -49,6 +49,14 @@ const menuItemSchema = new Schema<IFoodItemDocument>(
       required: [true, 'Selling price is required'],
       min: [0, 'Price must be a positive number'],
     },
+    fullPrice: {
+      type: Number,
+      min: [0, 'Full plate price must be a positive number'],
+    },
+    halfPrice: {
+      type: Number,
+      min: [0, 'Half plate price must be a positive number'],
+    },
     compareAtPrice: {
       type: Number,
       min: [0, 'Compare-at price must be a positive number'],
