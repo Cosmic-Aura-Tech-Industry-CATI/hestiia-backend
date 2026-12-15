@@ -25,6 +25,27 @@ router.get(
   controller.getAllDeliveries
 );
 
+router.get(
+  '/riders',
+  protect,
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF'),
+  controller.getRiders
+);
+
+router.post(
+  '/riders',
+  protect,
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'),
+  controller.createRider
+);
+
+router.delete(
+  '/riders/:id',
+  protect,
+  restrictTo('ADMIN', 'SUPERADMIN', 'MANAGER'),
+  controller.deleteRider
+);
+
 // 3. Verified Customer Tracking Route (guest cookie/header, tracking token, or phone proof)
 router.get('/track/:orderNumber', optionalAuth, guestIdentityMiddleware, controller.getDeliveryByOrder);
 
