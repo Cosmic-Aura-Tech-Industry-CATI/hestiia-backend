@@ -166,7 +166,7 @@ export const cartService = {
               ...(slugs.length > 0 ? [{ slug: { $in: slugs } }] : []),
             ],
           })
-            .select('name slug price image available')
+            .select('name slug price fullPrice halfPrice image available')
             .lean();
         } catch { }
       }
@@ -187,12 +187,15 @@ export const cartService = {
           }
         }
         if (dish) {
-          if (dish.price !== item.price) {
+          const validPrices = [dish.price, dish.fullPrice, dish.halfPrice].filter(
+            (p): p is number => typeof p === 'number' && p > 0
+          );
+          if (!validPrices.includes(item.price)) {
             item.price = dish.price;
             item.priceInPaise = Math.round(dish.price * 100);
             modified = true;
           }
-          if (dish.name !== item.name) {
+          if (dish.name && !item.name.startsWith(dish.name)) {
             item.name = dish.name;
             modified = true;
           }
