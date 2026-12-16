@@ -19,8 +19,8 @@ export const menuService = {
       category: doc?.category || '',
       description: doc?.description || '',
       fullDescription: doc?.fullDescription || '',
-      price: doc?.price ?? 0,
-      fullPrice: doc?.fullPrice ?? doc?.price ?? 0,
+      price: doc?.price,
+      fullPrice: doc?.fullPrice,
       halfPrice: doc?.halfPrice,
       compareAtPrice: doc?.compareAtPrice,
       image: doc?.image || '/uploads/menu/default-dish.webp',
@@ -270,8 +270,6 @@ export const menuService = {
       throw new AppError('Prices must be non-negative numbers.', 400);
     }
 
-    const numericPrice = numericBase ?? numericFull ?? numericHalf ?? 0;
-
     const cleanName = name.trim();
 
     // Auto-generate unique slug
@@ -305,7 +303,7 @@ export const menuService = {
         category: category.trim(),
         description: (description || '').trim(),
         fullDescription: (fullDescription || description || '').trim(),
-        price: numericPrice,
+        price: numericBase,
         fullPrice: numericFull,
         halfPrice: numericHalf,
         compareAtPrice: compareAtPrice ? Number(compareAtPrice) : undefined,
@@ -411,7 +409,7 @@ export const menuService = {
 
     if (price !== undefined) {
       if (price === null || price === '') {
-        updateFields.price = updateFields.fullPrice ?? updateFields.halfPrice ?? 0;
+        unsetFields.price = 1;
       } else {
         const numPrice = Number(price);
         if (isNaN(numPrice) || numPrice < 0) {
@@ -419,8 +417,6 @@ export const menuService = {
         }
         updateFields.price = numPrice;
       }
-    } else if (updateFields.fullPrice !== undefined || updateFields.halfPrice !== undefined) {
-      updateFields.price = updateFields.fullPrice ?? updateFields.halfPrice ?? dish.price;
     }
 
     if (compareAtPrice !== undefined) {

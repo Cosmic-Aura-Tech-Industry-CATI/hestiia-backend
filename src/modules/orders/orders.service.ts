@@ -370,7 +370,7 @@ export const ordersService = {
             : requestedItem.portion === 'base'
               ? 'base'
               : undefined;
-      let resolvedUnitPrice = dish.price;
+      let resolvedUnitPrice = dish.price ?? dish.fullPrice ?? dish.halfPrice ?? 0;
       let resolvedItemName = dish.name;
 
       if (
@@ -390,7 +390,9 @@ export const ordersService = {
           dish.fullPrice !== dish.price)
       ) {
         resolvedUnitPrice =
-          typeof dish.fullPrice === 'number' && dish.fullPrice >= 0 ? dish.fullPrice : dish.price;
+          typeof dish.fullPrice === 'number' && dish.fullPrice >= 0
+            ? dish.fullPrice
+            : dish.price ?? dish.halfPrice ?? 0;
         if (
           (typeof dish.halfPrice === 'number' && dish.halfPrice >= 0) ||
           (typeof dish.price === 'number' && dish.price !== resolvedUnitPrice)
