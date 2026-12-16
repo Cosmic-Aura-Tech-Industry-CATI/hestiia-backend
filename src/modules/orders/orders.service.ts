@@ -324,7 +324,7 @@ export const ordersService = {
               : []),
           ],
         })
-          .select('name slug price available image')
+          .select('name slug price fullPrice halfPrice available image')
           .lean();
       } catch (err: any) {
         logger.warn(`[Orders] Batch dish query failed, falling back to per-item lookup: ${err?.message}`);
@@ -362,14 +362,35 @@ export const ordersService = {
         throw new AppError(`Invalid quantity for '${dish.name}'. Quantity must be between 1 and 99.`, 400);
       }
       const qty = Math.floor(rawQty);
-      const priceInPaise = Math.round(dish.price * 100);
+      const requestedPortion =
+        requestedItem.portion === 'half' ? 'half' : requestedItem.portion === 'full' ? 'full' : undefined;
+      let resolvedUnitPrice = dish.price;
+      let resolvedItemName = dish.name;
+
+      if (
+        (requestedPortion === 'half' ||
+          (!requestedPortion && Number(requestedItem.price) === Number(dish.halfPrice))) &&
+        typeof dish.halfPrice === 'number' &&
+        dish.halfPrice > 0
+      ) {
+        resolvedUnitPrice = dish.halfPrice;
+        resolvedItemName = `${dish.name} (Half Plate)`;
+      } else if (requestedPortion === 'full') {
+        resolvedUnitPrice =
+          typeof dish.fullPrice === 'number' && dish.fullPrice > 0 ? dish.fullPrice : dish.price;
+        if (typeof dish.halfPrice === 'number' && dish.halfPrice > 0) {
+          resolvedItemName = `${dish.name} (Full Plate)`;
+        }
+      }
+
+      const priceInPaise = Math.round(resolvedUnitPrice * 100);
       const itemTotalPaise = priceInPaise * qty;
       calculatedSubtotalPaise += itemTotalPaise;
 
       verifiedItems.push({
         dishId: dish._id ? dish._id.toString() : dish.id,
-        name: dish.name,
-        price: dish.price,
+        name: resolvedItemName,
+        price: resolvedUnitPrice,
         priceInPaise,
         quantity: qty,
         total: itemTotalPaise / 100,
