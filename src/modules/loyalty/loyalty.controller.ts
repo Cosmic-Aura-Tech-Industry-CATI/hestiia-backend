@@ -56,12 +56,13 @@ export const getCustomerProfile = catchAsync(async (req: Request, res: Response)
 });
 
 export const manualAdjustment = catchAsync(async (req: Request, res: Response) => {
-  const { phone, points, reason } = req.body;
+  const { phone, points, reason, customerName } = req.body;
   const result = await loyaltyService.manualPointsAdjustment(
     phone,
     points,
     reason,
-    (req as any).user
+    (req as any).user,
+    customerName
   );
   sendSuccess(res, result, 200, 'Points adjustment recorded successfully');
 });

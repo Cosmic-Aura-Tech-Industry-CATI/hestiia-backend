@@ -200,9 +200,10 @@ export const loyaltyService = {
     if (mongoose.connection.readyState === 1) {
       try {
         let account = await LoyaltyAccount.findOne({ phone: cleanPhone });
+        const cleanInputName = customerName ? String(customerName).trim() : '';
         if (!account) {
           const customer = await Customer.findOne({ phone: cleanPhone }).lean();
-          const name = customerName || customer?.name || 'Valued Guest';
+          const name = cleanInputName || customer?.name || 'Valued Guest';
           const custEmail = email || customer?.email || '';
           const refCode = `HEST-${cleanPhone.slice(-4)}-${crypto.randomInt(10, 100)}`;
 
@@ -229,6 +230,19 @@ export const loyaltyService = {
               description: 'Welcome to Hestiia Dining Club! 100 Bonus Points credited.',
               performedBy: 'system',
             });
+          }
+        } else if (
+          (!account.customerName || account.customerName === 'Valued Guest') &&
+          (cleanInputName || mongoose.connection.readyState === 1)
+        ) {
+          let resolvedName = cleanInputName;
+          if (!resolvedName) {
+            const customer = await Customer.findOne({ phone: cleanPhone }).select('name').lean();
+            if (customer?.name) resolvedName = customer.name;
+          }
+          if (resolvedName && resolvedName !== account.customerName) {
+            account.customerName = resolvedName;
+            await LoyaltyAccount.updateOne({ _id: account._id }, { $set: { customerName: resolvedName } }).catch(() => {});
           }
         }
         return account.toJSON ? account.toJSON() : account;
@@ -272,13 +286,57 @@ export const loyaltyService = {
   /**
    * Get full profile, tier progress, and transaction history
    */
-  async getProfile(phone: string, ctx?: LoyaltyAccessContext): Promise<any> {
-    const cleanPhone = String(phone || '').trim();
-    if (!cleanPhone) {
-      throw new BadRequestError('Customer phone number is required');
+  async getProfile(phoneOrQuery: string, ctx?: LoyaltyAccessContext): Promise<any> {
+    const rawQuery = String(phoneOrQuery || '').trim();
+    if (!rawQuery) {
+      throw new BadRequestError('Customer phone number or name is required');
     }
+
+    let cleanPhone = rawQuery;
+    let resolvedCustomerName: string | undefined;
+    const isStaffCaller = ['ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF'].includes(
+      String(ctx?.user?.role || '').toUpperCase()
+    );
+    const digitsOnly = rawQuery.replace(/\D/g, '');
+    const looksLikePhone = digitsOnly.length >= 7 && /^[\d+\-\s()]+$/.test(rawQuery);
+
+    if (!looksLikePhone && isStaffCaller && mongoose.connection.readyState === 1) {
+      if (mongoose.Types.ObjectId.isValid(rawQuery)) {
+        const byAccId = await LoyaltyAccount.findById(rawQuery).lean();
+        if (byAccId?.phone) {
+          cleanPhone = byAccId.phone;
+          resolvedCustomerName = byAccId.customerName;
+        } else {
+          const byCustId = await Customer.findById(rawQuery).lean();
+          if (byCustId?.phone) {
+            cleanPhone = byCustId.phone;
+            resolvedCustomerName = byCustId.name;
+          }
+        }
+      } else {
+        const escaped = rawQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const byAccName = await LoyaltyAccount.findOne({
+          customerName: { $regex: escaped, $options: 'i' },
+        }).lean();
+        if (byAccName?.phone) {
+          cleanPhone = byAccName.phone;
+          resolvedCustomerName = byAccName.customerName;
+        } else {
+          const byCustName = await Customer.findOne({
+            name: { $regex: escaped, $options: 'i' },
+          }).lean();
+          if (byCustName?.phone) {
+            cleanPhone = byCustName.phone;
+            resolvedCustomerName = byCustName.name;
+          } else {
+            throw new BadRequestError(`No customer or loyalty account found matching "${rawQuery}".`);
+          }
+        }
+      }
+    }
+
     await authorizeLoyaltyAccess(cleanPhone, ctx);
-    const account = await this.getOrCreateAccount(cleanPhone);
+    const account = await this.getOrCreateAccount(cleanPhone, resolvedCustomerName);
     const tierRules = LOYALTY_TIER_RULES[account.tier as LoyaltyTier] || LOYALTY_TIER_RULES.bronze;
 
     // Next tier calculation
@@ -710,18 +768,23 @@ export const loyaltyService = {
     phone: string,
     pointsDelta: number,
     reason: string,
-    staffUser?: any
+    staffUser?: any,
+    customerName?: string
   ): Promise<any> {
     const cleanPhone = String(phone || '').trim();
+    const cleanName = customerName ? String(customerName).trim() : '';
     const delta = Number(pointsDelta);
     if (!cleanPhone) throw new BadRequestError('Phone number is required');
     if (!delta || isNaN(delta)) throw new BadRequestError('Valid points delta is required');
     if (!reason?.trim()) throw new BadRequestError('Reason for points adjustment is required');
 
-    const account = await this.getOrCreateAccount(cleanPhone);
+    const account = await this.getOrCreateAccount(cleanPhone, cleanName || undefined);
     const newBalance = Math.max(0, account.currentPoints + delta);
     const newLifetime = delta > 0 ? account.lifetimePointsEarned + delta : account.lifetimePointsEarned;
     const updatedTier = this.calculateTier(newLifetime);
+    const nextCustomerName =
+      cleanName ||
+      (account.customerName && account.customerName !== 'Valued Guest' ? account.customerName : undefined);
 
     if (mongoose.connection.readyState === 1) {
       try {
@@ -732,6 +795,7 @@ export const loyaltyService = {
               currentPoints: newBalance,
               lifetimePointsEarned: newLifetime,
               tier: updatedTier,
+              ...(nextCustomerName ? { customerName: nextCustomerName } : {}),
             },
           }
         );
@@ -806,6 +870,7 @@ export const loyaltyService = {
                   $project: {
                     _id: 0,
                     id: { $toString: '$_id' },
+                    phone: 1,
                     customerName: 1,
                     tier: 1,
                     currentPoints: 1,

@@ -4,7 +4,7 @@ import { AuthenticatedRequest } from '../../shared/middlewares/auth.middleware.j
 import { bookingsService } from './bookings.service.js';
 
 export const createBooking = catchAsync(async (req: Request, res: Response) => {
-  const result = await bookingsService.createBooking(req.body);
+  const result = await bookingsService.createBooking(req.body, (req as AuthenticatedRequest).user);
   res.status(201).json({
     success: true,
     bookingId: result.bookingId,
