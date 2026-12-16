@@ -94,12 +94,14 @@ export const restaurantService = {
     const isClosedNow = todayInTz === closureDate;
     const isTargetClosed = targetDate ? targetDate.trim() === closureDate : false;
 
-    if (!isClosedNow && !isTargetClosed) {
+    const shouldBlock = targetDate ? isTargetClosed : isClosedNow;
+    if (!shouldBlock) {
       return { closed: false, message: '', closureDate };
     }
 
     const reason = settings.scheduledClosureReason?.trim();
-    const message = isClosedNow
+    const isEffectiveToday = targetDate ? isTargetClosed && isClosedNow : isClosedNow;
+    const message = isEffectiveToday
       ? reason
         ? `Today the restaurant is closed (${reason}).`
         : `Today the restaurant is closed (${closureDate}).`

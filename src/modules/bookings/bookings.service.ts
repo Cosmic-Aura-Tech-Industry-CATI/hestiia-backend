@@ -83,7 +83,7 @@ export const bookingsService = {
   /**
    * 1. Public Table Reservation Request (Persists in MongoDB Atlas)
    */
-  async createBooking(data: CreateBookingDTO) {
+  async createBooking(data: CreateBookingDTO, actorUser?: { role?: string }) {
     const name = (data.name || data.customerName || '')?.trim();
     const phone = (data.phone || '')?.trim();
     const email = data.email ? String(data.email).trim().toLowerCase() : '';
@@ -98,7 +98,10 @@ export const bookingsService = {
     }
 
     const liveSettings = await restaurantService.getInfo();
-    if (!liveSettings.tableReservationEnabled) {
+    const isStaffOrAdmin = ['ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF'].includes(
+      String(actorUser?.role || '').toUpperCase()
+    );
+    if (!isStaffOrAdmin && !liveSettings.tableReservationEnabled) {
       throw new AppError('Table reservations are currently paused. Please call our front desk directly.', 403);
     }
     const closureCheck = restaurantService.isClosedForScheduledDate(liveSettings, date);
