@@ -2,12 +2,14 @@ import mongoose from 'mongoose';
 import crypto from 'crypto';
 import { DeliveryAssignment, DeliveryRider, type IDeliveryAssignmentDocument } from './delivery.model.js';
 import { Order } from '../orders/order.model.js';
+import { Customer } from '../customers/customer.model.js';
 import { authorizeOrderAccess, type OrderAccessContext } from '../orders/orders.service.js';
 import { Setting } from '../settings/setting.model.js';
 import { db } from '../../shared/config/store.js';
 import { cache } from '../../config/redis.js';
 import { broadcast } from '../../sockets/socketServer.js';
 import { eventBus, DOMAIN_EVENTS } from '../../events/eventBus.js';
+import { emailService } from '../../shared/services/email.service.js';
 import { BadRequestError, NotFoundError } from '../../shared/errors/index.js';
 import type {
   IDeliveryZone,
@@ -260,6 +262,46 @@ export const deliveryService = {
     };
     broadcast(`room:order:${cleanOrderNumber}`, 'delivery:assigned', formattedSaved);
     broadcast('room:admin:chat', 'delivery:assigned', formattedSaved);
+
+    // Send non-blocking email notification to customer with rider & order details
+    (async () => {
+      try {
+        let recipientEmail = String(orderDoc.customerEmail || '').trim();
+        if (!recipientEmail && orderDoc.customerPhone && mongoose.connection.readyState === 1) {
+          const customer = await Customer.findOne({ phone: String(orderDoc.customerPhone).trim() })
+            .select('email')
+            .lean();
+          if (customer?.email) recipientEmail = String(customer.email).trim();
+        }
+        if (recipientEmail) {
+          await emailService.sendRiderAssignedEmail({
+            to: recipientEmail,
+            customerName: orderDoc.customerName || 'Guest',
+            orderNumber: cleanOrderNumber,
+            invoiceNumber: orderDoc.invoiceNumber,
+            riderName: assignmentPayload.riderName!,
+            riderPhone: assignmentPayload.riderPhone!,
+            vehicleNumber: assignmentPayload.vehicleNumber,
+            estimatedArrival,
+            deliveryAddress: orderDoc.deliveryAddress,
+            deliveryNotes: assignmentPayload.deliveryNotes,
+            items: Array.isArray(orderDoc.items)
+              ? orderDoc.items.map((item: any) => ({
+                  name: item.name || '',
+                  quantity: Number(item.quantity ?? 1),
+                  price: Number(item.price ?? 0),
+                  total: Number(item.total ?? 0),
+                }))
+              : [],
+            grandTotal: Number(orderDoc.grandTotal ?? 0),
+            paymentMethod: orderDoc.paymentMethod,
+            paymentStatus: orderDoc.paymentStatus,
+          });
+        }
+      } catch (err: any) {
+        console.warn(`[DeliveryService] Rider assigned email dispatch failed: ${err?.message}`);
+      }
+    })();
 
     return formattedSaved;
   },
