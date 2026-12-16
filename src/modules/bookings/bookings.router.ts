@@ -4,8 +4,8 @@ import * as bookingsController from './bookings.controller.js';
 
 const router = Router();
 
-// Public routes
-router.post('/', bookingsController.createBooking);
+// Public routes (optionalAuth allows authenticated staff/admin walk-in booking when public module is paused)
+router.post('/', optionalAuth, bookingsController.createBooking);
 router.get('/verify/:ref', optionalAuth, bookingsController.getBookingByRef);
 
 // Admin & Dining Floor routes
