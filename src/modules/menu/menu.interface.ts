@@ -8,7 +8,7 @@ export interface IFoodItem {
   category: string;
   description: string;
   fullDescription?: string;
-  price: number;
+  price?: number;
   fullPrice?: number;
   halfPrice?: number;
   compareAtPrice?: number;
@@ -31,7 +31,7 @@ export interface IFoodItemDocument extends Document {
   category: string;
   description: string;
   fullDescription?: string;
-  price: number;
+  price?: number;
   fullPrice?: number;
   halfPrice?: number;
   compareAtPrice?: number;
