@@ -363,7 +363,13 @@ export const ordersService = {
       }
       const qty = Math.floor(rawQty);
       const requestedPortion =
-        requestedItem.portion === 'half' ? 'half' : requestedItem.portion === 'full' ? 'full' : undefined;
+        requestedItem.portion === 'half'
+          ? 'half'
+          : requestedItem.portion === 'full'
+            ? 'full'
+            : requestedItem.portion === 'base'
+              ? 'base'
+              : undefined;
       let resolvedUnitPrice = dish.price;
       let resolvedItemName = dish.name;
 
@@ -371,14 +377,24 @@ export const ordersService = {
         (requestedPortion === 'half' ||
           (!requestedPortion && Number(requestedItem.price) === Number(dish.halfPrice))) &&
         typeof dish.halfPrice === 'number' &&
-        dish.halfPrice > 0
+        dish.halfPrice >= 0
       ) {
         resolvedUnitPrice = dish.halfPrice;
         resolvedItemName = `${dish.name} (Half Plate)`;
-      } else if (requestedPortion === 'full') {
+      } else if (
+        requestedPortion === 'full' ||
+        (!requestedPortion &&
+          typeof dish.fullPrice === 'number' &&
+          dish.fullPrice >= 0 &&
+          Number(requestedItem.price) === Number(dish.fullPrice) &&
+          dish.fullPrice !== dish.price)
+      ) {
         resolvedUnitPrice =
-          typeof dish.fullPrice === 'number' && dish.fullPrice > 0 ? dish.fullPrice : dish.price;
-        if (typeof dish.halfPrice === 'number' && dish.halfPrice > 0) {
+          typeof dish.fullPrice === 'number' && dish.fullPrice >= 0 ? dish.fullPrice : dish.price;
+        if (
+          (typeof dish.halfPrice === 'number' && dish.halfPrice >= 0) ||
+          (typeof dish.price === 'number' && dish.price !== resolvedUnitPrice)
+        ) {
           resolvedItemName = `${dish.name} (Full Plate)`;
         }
       }
