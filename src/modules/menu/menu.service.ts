@@ -158,7 +158,7 @@ export const menuService = {
             name: { $regex: new RegExp(`^${escapeRegex(id)}$`, 'i') },
           }).lean();
         }
-      } catch {}
+      } catch { }
     }
 
     if (!dish && mongoose.connection.readyState !== 1) {
@@ -258,10 +258,6 @@ export const menuService = {
     const hasHalf = halfPrice !== undefined && halfPrice !== null && halfPrice !== '';
     const hasBase = price !== undefined && price !== null && price !== '';
 
-    if (!hasFull && !hasHalf && !hasBase) {
-      throw new AppError('At least one price (Full Plate or Half Plate) is required.', 400);
-    }
-
     const numericFull = hasFull ? Number(fullPrice) : undefined;
     const numericHalf = hasHalf ? Number(halfPrice) : undefined;
     const numericBase = hasBase ? Number(price) : undefined;
@@ -274,7 +270,7 @@ export const menuService = {
       throw new AppError('Prices must be non-negative numbers.', 400);
     }
 
-    const numericPrice = numericFull ?? numericHalf ?? numericBase ?? 0;
+    const numericPrice = numericBase ?? numericFull ?? numericHalf ?? 0;
 
     const cleanName = name.trim();
 
@@ -364,6 +360,7 @@ export const menuService = {
     } = data;
 
     const updateFields: any = {};
+    const unsetFields: Record<string, 1> = {};
 
     if (name !== undefined) {
       const cleanName = name.trim();
@@ -390,7 +387,7 @@ export const menuService = {
 
     if (fullPrice !== undefined) {
       if (fullPrice === null || fullPrice === '') {
-        updateFields.fullPrice = undefined;
+        unsetFields.fullPrice = 1;
       } else {
         const numFull = Number(fullPrice);
         if (isNaN(numFull) || numFull < 0) {
@@ -402,7 +399,7 @@ export const menuService = {
 
     if (halfPrice !== undefined) {
       if (halfPrice === null || halfPrice === '') {
-        updateFields.halfPrice = undefined;
+        unsetFields.halfPrice = 1;
       } else {
         const numHalf = Number(halfPrice);
         if (isNaN(numHalf) || numHalf < 0) {
@@ -413,11 +410,15 @@ export const menuService = {
     }
 
     if (price !== undefined) {
-      const numPrice = Number(price);
-      if (isNaN(numPrice) || numPrice < 0) {
-        throw new AppError('Selling price must be a non-negative number.', 400);
+      if (price === null || price === '') {
+        updateFields.price = updateFields.fullPrice ?? updateFields.halfPrice ?? 0;
+      } else {
+        const numPrice = Number(price);
+        if (isNaN(numPrice) || numPrice < 0) {
+          throw new AppError('Selling price must be a non-negative number.', 400);
+        }
+        updateFields.price = numPrice;
       }
-      updateFields.price = numPrice;
     } else if (updateFields.fullPrice !== undefined || updateFields.halfPrice !== undefined) {
       updateFields.price = updateFields.fullPrice ?? updateFields.halfPrice ?? dish.price;
     }
@@ -469,9 +470,13 @@ export const menuService = {
     }
 
     try {
+      const updateOp: any = { $set: updateFields };
+      if (Object.keys(unsetFields).length > 0) {
+        updateOp.$unset = unsetFields;
+      }
       const updated = await MenuItem.findByIdAndUpdate(
         dish._id,
-        { $set: updateFields },
+        updateOp,
         { returnDocument: 'after', runValidators: true }
       ).lean();
 
