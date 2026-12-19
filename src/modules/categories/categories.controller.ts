@@ -29,10 +29,14 @@ export const createCategory = catchAsync(async (req: AuthenticatedRequest, res: 
 
 export const updateCategory = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
   const category = await categoriesService.updateCategory(String(req.params.id), req.body, req.user?.username);
+  const reassigned = Number((category as any).reassignedDishesCount || 0);
   res.status(200).json({
     success: true,
     category,
-    message: 'Category updated successfully.',
+    message:
+      reassigned > 0
+        ? `Category updated and ${reassigned} dish(es) reassigned to '${category.name}'.`
+        : 'Category updated successfully.',
   });
 });
 
