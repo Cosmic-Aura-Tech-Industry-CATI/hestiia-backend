@@ -68,12 +68,11 @@ export const menuService = {
     }
     andConditions.push({ name: { $not: /^\[Archived\]/ } });
 
-    // Category filtering
+    // Category filtering (case-insensitive exact match)
     if (category && category !== 'All' && category !== 'all') {
       const cleanCat = category.trim();
-      const capitalized = cleanCat.charAt(0).toUpperCase() + cleanCat.slice(1).toLowerCase();
       andConditions.push({
-        $or: [{ category: cleanCat }, { category: capitalized }],
+        category: { $regex: new RegExp(`^${escapeRegex(cleanCat)}$`, 'i') },
       });
     }
 
