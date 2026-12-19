@@ -22,7 +22,7 @@ export const menuService = {
       price: doc?.price,
       fullPrice: doc?.fullPrice,
       halfPrice: doc?.halfPrice,
-      compareAtPrice: doc?.compareAtPrice,
+      isMrp: doc?.isMrp ?? false,
       image: doc?.image || '/uploads/menu/default-dish.webp',
       isVeg: doc?.isVeg ?? true,
       isSignature: doc?.isSignature ?? false,
@@ -102,7 +102,7 @@ export const menuService = {
     if (mongoose.connection.readyState === 1) {
       try {
         dishes = await MenuItem.find(filter)
-          .select('name slug category description price fullPrice halfPrice compareAtPrice image isVeg isSignature spiceLevel preparationTime ingredients available displayOrder createdAt')
+          .select('name slug category description price fullPrice halfPrice isMrp image isVeg isSignature spiceLevel preparationTime ingredients available displayOrder createdAt')
           .sort({ displayOrder: 1, createdAt: 1 })
           .lean();
       } catch {
@@ -236,7 +236,7 @@ export const menuService = {
       price,
       fullPrice,
       halfPrice,
-      compareAtPrice,
+      isMrp,
       image,
       isVeg,
       isSignature,
@@ -306,7 +306,7 @@ export const menuService = {
         price: numericBase,
         fullPrice: numericFull,
         halfPrice: numericHalf,
-        compareAtPrice: compareAtPrice ? Number(compareAtPrice) : undefined,
+        isMrp: Boolean(isMrp),
         image: image || '/uploads/menu/default-dish.webp',
         isVeg: Boolean(isVeg),
         isSignature: Boolean(isSignature),
@@ -345,7 +345,7 @@ export const menuService = {
       price,
       fullPrice,
       halfPrice,
-      compareAtPrice,
+      isMrp,
       image,
       isVeg,
       isSignature,
@@ -419,8 +419,8 @@ export const menuService = {
       }
     }
 
-    if (compareAtPrice !== undefined) {
-      updateFields.compareAtPrice = compareAtPrice ? Number(compareAtPrice) : null;
+    if (isMrp !== undefined) {
+      updateFields.isMrp = Boolean(isMrp);
     }
 
     if (image !== undefined) {

@@ -11,7 +11,7 @@ export interface IFoodItem {
   price?: number;
   fullPrice?: number;
   halfPrice?: number;
-  compareAtPrice?: number;
+  isMrp?: boolean;
   image: string;
   isVeg: boolean;
   isSignature?: boolean;
@@ -34,7 +34,7 @@ export interface IFoodItemDocument extends Document {
   price?: number;
   fullPrice?: number;
   halfPrice?: number;
-  compareAtPrice?: number;
+  isMrp?: boolean;
   image: string;
   isVeg: boolean;
   isSignature?: boolean;
