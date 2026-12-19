@@ -3,6 +3,7 @@ import { Category, type ICategoryDocument } from './category.model.js';
 import { MenuItem } from '../menu/menu.model.js';
 import { db } from '../../shared/config/store.js';
 import { AppError } from '../../shared/utils/appError.js';
+import { escapeRegex } from '../../shared/utils/index.js';
 
 export const categoriesService = {
   /**
@@ -237,7 +238,9 @@ export const categoriesService = {
     }
 
     const targetId = (category as any)._id ? String((category as any)._id) : String((category as any).id);
+    const previousName = String((category as any).name || '').trim();
     const updateFields: any = {};
+    let reassignedDishesCount = 0;
 
     if (name !== undefined) {
       const cleanName = name.trim();
@@ -286,6 +289,20 @@ export const categoriesService = {
         ).lean();
 
         if (updated) {
+          const isRenamed =
+            typeof updateFields.name === 'string' &&
+            previousName.length > 0 &&
+            updateFields.name !== previousName;
+
+          if (isRenamed) {
+            const matchRegex = new RegExp(`^${escapeRegex(previousName)}$`, 'i');
+            const cascadeRes = await MenuItem.updateMany(
+              { category: { $regex: matchRegex } },
+              { $set: { category: updateFields.name } }
+            );
+            reassignedDishesCount = cascadeRes.modifiedCount ?? 0;
+          }
+
           db.updateState((state) => {
             const idx = state.categories.findIndex((c) => c.id === targetId || (c as any)._id === targetId);
             if (idx !== -1) {
@@ -294,9 +311,24 @@ export const categoriesService = {
                 ...updateFields,
               };
             }
+            if (isRenamed && Array.isArray(state.dishes)) {
+              const prevLower = previousName.toLowerCase();
+              for (const dish of state.dishes) {
+                if (dish.category && dish.category.trim().toLowerCase() === prevLower) {
+                  dish.category = updateFields.name;
+                }
+              }
+            }
           });
-          db.logAudit('UPDATE_CATEGORY', username, `Updated category: ${updated.name}`);
-          return this.formatCategory(updated);
+
+          const auditDetails = isRenamed
+            ? `Updated category: ${previousName} -> ${updated.name} (reassigned ${reassignedDishesCount} dish(es))`
+            : `Updated category: ${updated.name}`;
+          db.logAudit('UPDATE_CATEGORY', username, auditDetails);
+          return {
+            ...this.formatCategory(updated),
+            reassignedDishesCount,
+          };
         }
       } catch (err: any) {
         if (err.code === 11000) {
@@ -308,6 +340,11 @@ export const categoriesService = {
 
     // Local store mode update
     let updatedLocal: any;
+    const isRenamedLocal =
+      typeof updateFields.name === 'string' &&
+      previousName.length > 0 &&
+      updateFields.name !== previousName;
+
     db.updateState((state) => {
       const idx = state.categories.findIndex((c) => c.id === targetId || (c as any)._id === targetId);
       if (idx !== -1) {
@@ -317,10 +354,28 @@ export const categoriesService = {
         };
         updatedLocal = state.categories[idx];
       }
+      if (isRenamedLocal && Array.isArray(state.dishes)) {
+        const prevLower = previousName.toLowerCase();
+        for (const dish of state.dishes) {
+          if (dish.category && dish.category.trim().toLowerCase() === prevLower) {
+            dish.category = updateFields.name;
+            reassignedDishesCount++;
+          }
+        }
+      }
     });
     if (!updatedLocal) throw new AppError('Failed to update category.', 500);
-    db.logAudit('UPDATE_CATEGORY', username, `Updated category: ${updatedLocal.name}`);
-    return this.formatCategory(updatedLocal);
+    db.logAudit(
+      'UPDATE_CATEGORY',
+      username,
+      isRenamedLocal
+        ? `Updated category: ${previousName} -> ${updatedLocal.name} (reassigned ${reassignedDishesCount} dish(es))`
+        : `Updated category: ${updatedLocal.name}`
+    );
+    return {
+      ...this.formatCategory(updatedLocal),
+      reassignedDishesCount,
+    };
   },
 
   /**
