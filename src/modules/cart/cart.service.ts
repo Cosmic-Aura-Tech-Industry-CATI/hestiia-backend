@@ -73,6 +73,32 @@ export const cartService = {
     const baseDeliveryFee = Number(settings?.deliveryFee ?? 40);
 
     let calculatedSubtotalPaise = 0;
+    let taxableItemsSubtotalPaise = 0;
+
+    // Look up isMrp flags so MRP items (e.g. bottled water) are excluded from extra GST
+    const mrpDishIds = new Set<string>();
+    if (mongoose.connection.readyState === 1 && cart.items.length > 0) {
+      const rawIds = cart.items.map((i) => String(i.dishId || '').trim()).filter(Boolean);
+      const validIds = rawIds.filter((id) => mongoose.Types.ObjectId.isValid(id));
+      const slugs = rawIds.filter((id) => !mongoose.Types.ObjectId.isValid(id));
+      if (validIds.length > 0 || slugs.length > 0) {
+        try {
+          const mrpDishes = await MenuItem.find({
+            isMrp: true,
+            $or: [
+              ...(validIds.length > 0 ? [{ _id: { $in: validIds } }] : []),
+              ...(slugs.length > 0 ? [{ slug: { $in: slugs } }] : []),
+            ],
+          })
+            .select('_id slug')
+            .lean();
+          for (const d of mrpDishes) {
+            if (d._id) mrpDishIds.add(d._id.toString());
+            if (d.slug) mrpDishIds.add(d.slug.toLowerCase());
+          }
+        } catch {}
+      }
+    }
 
     for (const item of cart.items) {
       const priceInPaise = item.priceInPaise || Math.round(item.price * 100);
@@ -81,13 +107,18 @@ export const cartService = {
       item.total = itemTotalPaise / 100;
       item.totalInPaise = itemTotalPaise;
       calculatedSubtotalPaise += itemTotalPaise;
+      const itemKey = String(item.dishId || '').trim();
+      const isMrpItem = mrpDishIds.has(itemKey) || mrpDishIds.has(itemKey.toLowerCase());
+      if (!isMrpItem) {
+        taxableItemsSubtotalPaise += itemTotalPaise;
+      }
     }
 
     cart.subtotalInPaise = calculatedSubtotalPaise;
     cart.subtotal = calculatedSubtotalPaise / 100;
 
-    // Calculate Tax in integer paise
-    const taxInPaise = Math.round((calculatedSubtotalPaise * taxRatePercent) / 100);
+    // Calculate Tax in integer paise (only on non-MRP items)
+    const taxInPaise = Math.round((taxableItemsSubtotalPaise * taxRatePercent) / 100);
     cart.taxInPaise = taxInPaise;
     cart.taxAmount = taxInPaise / 100;
 
@@ -115,12 +146,12 @@ export const cartService = {
     cart.discountInPaise = discountInPaise;
     cart.discountAmount = discountInPaise / 100;
 
-    // Reset tax calculation on discounted taxable subtotal
-    const taxablePaise = Math.max(0, calculatedSubtotalPaise - discountInPaise);
+    // Reset tax calculation on discounted taxable subtotal (excluding MRP items)
+    const taxablePaise = Math.max(0, taxableItemsSubtotalPaise - discountInPaise);
     cart.taxInPaise = Math.round((taxablePaise * taxRatePercent) / 100);
     cart.taxAmount = cart.taxInPaise / 100;
 
-    const grandTotalPaise = Math.max(0, taxablePaise + cart.taxInPaise + deliveryInPaise);
+    const grandTotalPaise = Math.max(0, calculatedSubtotalPaise - discountInPaise + cart.taxInPaise + deliveryInPaise);
     cart.grandTotalInPaise = grandTotalPaise;
     cart.grandTotal = grandTotalPaise / 100;
 

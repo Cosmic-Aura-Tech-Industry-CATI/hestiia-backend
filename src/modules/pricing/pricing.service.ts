@@ -98,6 +98,7 @@ export const pricingService = {
 
     // 1. Server-verified MenuItem pricing & Integer Paise Subtotal
     let subtotalPaise = 0;
+    let mrpSubtotalPaise = 0;
     let itemCount = 0;
 
     const rawDishIds = req.items.map((i) => String(i.dishId || '').trim()).filter(Boolean);
@@ -114,7 +115,7 @@ export const pricingService = {
         orClauses.push({ name: { $in: itemNames.map((n) => new RegExp(`^${escapeRegex(n)}$`, 'i')) } });
       }
       if (orClauses.length > 0) {
-        const dishes = await MenuItem.find({ $or: orClauses }).select('name slug price available').lean();
+        const dishes = await MenuItem.find({ $or: orClauses }).select('name slug price isMrp available').lean();
         for (const d of dishes) {
           if (d._id) dishMap.set(d._id.toString(), d);
           if (d.slug) dishMap.set(d.slug.toLowerCase(), d);
@@ -147,7 +148,11 @@ export const pricingService = {
         verifiedPrice = Math.max(0, Number(item.price) || 0);
       }
 
-      subtotalPaise += Math.round(verifiedPrice * 100) * qty;
+      const itemTotalPaise = Math.round(verifiedPrice * 100) * qty;
+      subtotalPaise += itemTotalPaise;
+      if (matchedDish?.isMrp) {
+        mrpSubtotalPaise += itemTotalPaise;
+      }
       itemCount += qty;
     }
 
@@ -222,8 +227,9 @@ export const pricingService = {
       deliveryFeePaise = Math.round(baseFee * 100);
     }
 
-    // 6. Taxable Base Calculation
-    const taxablePaise = Math.max(0, subtotalPaise + packagingPaise - discountPaise);
+    // 6. Taxable Base Calculation (exclude MRP items which are already tax-inclusive)
+    const taxableItemsPaise = Math.max(0, subtotalPaise - mrpSubtotalPaise);
+    const taxablePaise = Math.max(0, taxableItemsPaise + packagingPaise - discountPaise);
 
     // 7. Dynamic Taxes via TaxService (CGST + SGST)
     const taxConfig = await taxService.getConfig();

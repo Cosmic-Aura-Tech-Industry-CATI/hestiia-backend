@@ -304,6 +304,7 @@ export const ordersService = {
     // 2. Strict Menu Verification & Integer Paise Snapshot
     const verifiedItems: IOrderItem[] = [];
     let calculatedSubtotalPaise = 0;
+    let taxableItemsSubtotalPaise = 0;
 
     // High-performance batch dish lookup: resolves entire order tray in a single MongoDB query
     const rawItemIds = items.map((i: any) => String(i.dishId || i.id || '').trim()).filter(Boolean);
@@ -324,7 +325,7 @@ export const ordersService = {
               : []),
           ],
         })
-          .select('name slug price fullPrice halfPrice available image')
+          .select('name slug price fullPrice halfPrice isMrp available image')
           .lean();
       } catch (err: any) {
         logger.warn(`[Orders] Batch dish query failed, falling back to per-item lookup: ${err?.message}`);
@@ -404,6 +405,9 @@ export const ordersService = {
       const priceInPaise = Math.round(resolvedUnitPrice * 100);
       const itemTotalPaise = priceInPaise * qty;
       calculatedSubtotalPaise += itemTotalPaise;
+      if (!dish.isMrp) {
+        taxableItemsSubtotalPaise += itemTotalPaise;
+      }
 
       verifiedItems.push({
         dishId: dish._id ? dish._id.toString() : dish.id,
@@ -446,11 +450,11 @@ export const ordersService = {
       discountAmount = couponResult.discountAmount;
     }
 
-    const taxableSubtotalPaise = Math.max(0, calculatedSubtotalPaise - discountInPaise);
+    const taxableSubtotalPaise = Math.max(0, taxableItemsSubtotalPaise - discountInPaise);
     const taxInPaise = Math.round((taxableSubtotalPaise * taxRatePercent) / 100);
     const taxAmount = taxInPaise / 100;
 
-    const grandTotalPaise = Math.max(0, taxableSubtotalPaise + taxInPaise + deliveryInPaise);
+    const grandTotalPaise = Math.max(0, calculatedSubtotalPaise - discountInPaise + taxInPaise + deliveryInPaise);
     const grandTotal = grandTotalPaise / 100;
 
     const isMongoConnected = mongoose.connection.readyState === 1;
