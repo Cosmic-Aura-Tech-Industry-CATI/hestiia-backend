@@ -56,9 +56,9 @@ const menuItemSchema = new Schema<IFoodItemDocument>(
       type: Number,
       min: [0, 'Half plate price must be a positive number'],
     },
-    compareAtPrice: {
-      type: Number,
-      min: [0, 'Compare-at price must be a positive number'],
+    isMrp: {
+      type: Boolean,
+      default: false,
     },
     image: {
       type: String,
