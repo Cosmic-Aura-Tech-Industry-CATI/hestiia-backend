@@ -1,6 +1,6 @@
 import { Document } from 'mongoose';
 
-export type UserRole = 'ADMIN' | 'STAFF' | 'SUPERADMIN' | 'MANAGER';
+export type UserRole = 'ADMIN' | 'STAFF' | 'SUPERADMIN' | 'MANAGER' | 'OWNER';
 export type UserStatus = 'ACTIVE' | 'INACTIVE';
 
 export interface IUser {
