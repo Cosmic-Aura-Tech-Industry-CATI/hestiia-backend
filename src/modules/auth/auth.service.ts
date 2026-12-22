@@ -20,19 +20,11 @@ import { IAdminUser, UserRole, UserStatus } from './auth.interface.js';
 import { userRepository } from '../users/user.repository.js';
 import { User, IUserDocument } from '../users/user.model.js';
 import { otpService } from '../otp/otp.service.js';
+import { maskEmail, normalizeRole, getRoleDisplayLabel } from '../../shared/utils/index.js';
+import { invalidateAuthUserCache } from '../../shared/middlewares/auth.middleware.js';
 
-function maskEmail(email: string): string {
-  if (!email || !email.includes('@')) return email || '';
-  const [name, domain] = email.split('@');
-  if (name.length <= 2) {
-    return `${name[0]}*@${domain}`;
-  }
-  return `${name.slice(0, 2)}${'*'.repeat(Math.max(1, name.length - 3))}${name.slice(-1)}@${domain}`;
-}
-
-function sanitizeUser(user: IUserDocument | any): IAdminUser {
-  const rawRole = (user.role || '').toUpperCase();
-  const canonicalRole: UserRole = rawRole === 'STAFF' ? 'STAFF' : 'ADMIN';
+function sanitizeUser(user: IUserDocument | any): IAdminUser & { roleLabel: 'Owner' | 'Manager' } {
+  const canonicalRole: UserRole = normalizeRole(user.role);
 
   return {
     id: user._id ? String(user._id) : user.id,
@@ -40,6 +32,7 @@ function sanitizeUser(user: IUserDocument | any): IAdminUser {
     email: user.email,
     username: user.username,
     role: canonicalRole,
+    roleLabel: getRoleDisplayLabel(canonicalRole),
     status: (user.status || (user.active ? 'ACTIVE' : 'INACTIVE')) as UserStatus,
     lastLogin: user.lastLogin,
     createdAt: user.createdAt,
@@ -118,6 +111,10 @@ export const authService = {
     if (!identifier || !password) {
       throw new AppError('Email/username and password are required.', 400);
     }
+    // Guard against excessively long password payloads (bcrypt DoS prevention)
+    if (typeof password !== 'string' || password.length > 128) {
+      throw new AppError('Invalid credentials. Please check your email/username and password.', 401);
+    }
 
     const cleanInput = identifier.trim().toLowerCase();
     const attemptKey = `${ip}_${cleanInput}`;
@@ -181,13 +178,13 @@ export const authService = {
       throw new AppError('Your account has been deactivated. Please contact the administrator.', 401);
     }
 
-    // 4. Role-specific portal validation
-    const userRole = ((user.role || '').toUpperCase() === 'STAFF') ? 'STAFF' : 'ADMIN';
+    // 4. Role-specific portal validation (ADMIN = Owner, STAFF = Manager)
+    const userRole = normalizeRole(user.role);
 
     if (requiredRole === 'ADMIN' && userRole === 'STAFF') {
-      db.logAudit('AUTH_ADMIN_LOGIN_REJECTED', cleanInput, 'Staff member attempted to log into Admin Portal', ip);
+      db.logAudit('AUTH_ADMIN_LOGIN_REJECTED', cleanInput, 'Manager account attempted to sign in to Owner Portal', ip);
       throw new AppError(
-        'Access denied: Staff accounts cannot log into the Admin Management Portal. Please use the Staff Operations login.',
+        'Access denied: Manager accounts cannot sign in to the Owner Portal. Please switch to Manager Sign In.',
         403
       );
     }
@@ -197,11 +194,13 @@ export const authService = {
     loginAttempts.delete(accountAttemptKey);
 
     // 5. Trigger mandatory Email OTP verification (LOGIN_2FA)
+    // Use asyncDispatch so the login API responds in <400ms instead of blocking on external Resend HTTPS calls
     const otpResult = await otpService.generateAndSendOtp(
       String(user._id),
       user.email,
       'LOGIN_2FA',
-      user.name
+      user.name,
+      { asyncDispatch: true }
     );
 
     db.logAudit(
@@ -288,10 +287,10 @@ export const authService = {
       throw new AppError('Your account has been deactivated. Please contact the Superadmin.', 401);
     }
 
-    const userRole = ((user.role || '').toUpperCase() === 'STAFF') ? 'STAFF' : 'ADMIN';
+    const userRole = normalizeRole(user.role);
     if (requiredRole === 'ADMIN' && userRole === 'STAFF') {
       throw new AppError(
-        'Access denied: Staff accounts cannot authenticate into the Admin Management Portal.',
+        'Access denied: Manager accounts cannot sign in to the Owner Portal. Please switch to Manager Sign In.',
         403
       );
     }
@@ -305,11 +304,11 @@ export const authService = {
     // 4. Generate JWT tokens
     const { accessToken, refreshToken } = this.generateTokenPair(user);
 
-    db.logAudit('AUTH_LOGIN_SUCCESS', user.email, `User successfully authenticated as ${userRole} with OTP verification`, ip);
+    db.logAudit('AUTH_LOGIN_SUCCESS', user.email, `User successfully authenticated as ${getRoleDisplayLabel(userRole)} with OTP verification`, ip);
 
     const welcomeMessage = userRole === 'STAFF'
-      ? 'Authentication successful. Welcome to Hestiia Staff Operations.'
-      : 'Authentication successful. Welcome to Hestiia Restaurant Administration.';
+      ? 'Sign in successful. Welcome to Hestiia Manager Operations.'
+      : 'Sign in successful. Welcome to Hestiia Owner Portal.';
 
     return {
       success: true,
@@ -446,6 +445,8 @@ export const authService = {
       }
     });
 
+    // Invalidate short-TTL auth cache so revoked tokens fail immediately
+    invalidateAuthUserCache(userId);
     db.logAudit('AUTH_LOGOUT', email, 'Session invalidated and logged out', ip);
   },
 

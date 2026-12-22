@@ -1,17 +1,9 @@
 import crypto from 'crypto';
 import { AppError } from '../../shared/utils/appError.js';
 import { emailService } from '../../shared/services/email.service.js';
+import { maskEmail } from '../../shared/utils/index.js';
 import { IOtpRepository, IOtpService, OtpType } from './otp.interface.js';
 import { otpRepository as defaultOtpRepository } from './otp.repository.js';
-
-function maskEmail(email: string): string {
-  if (!email || !email.includes('@')) return email || '';
-  const [name, domain] = email.split('@');
-  if (name.length <= 2) {
-    return `${name[0]}*@${domain}`;
-  }
-  return `${name.slice(0, 2)}${'*'.repeat(Math.max(1, name.length - 3))}${name.slice(-1)}@${domain}`;
-}
 
 export class OtpService implements IOtpService {
   constructor(private readonly otpRepo: IOtpRepository = defaultOtpRepository) { }
@@ -20,7 +12,8 @@ export class OtpService implements IOtpService {
     userId: string,
     email: string,
     otpType: OtpType,
-    recipientName = 'Staff Member'
+    recipientName = 'Manager',
+    options?: { asyncDispatch?: boolean }
   ): Promise<{
     otpSessionId: string;
     maskedEmail: string;
@@ -59,20 +52,45 @@ export class OtpService implements IOtpService {
     }
 
     // 4. Dispatch OTP via Resend email service (never leak OTP via API response)
-    try {
-      await emailService.sendOtpEmail({
-        to: normalizedEmail,
-        recipientName,
-        otp: plainOtp,
-        purpose: otpType,
-        expiresInMinutes: 10,
-      });
-    } catch (emailErr: any) {
-      if (createdRecordId) {
-        await this.otpRepo.deleteOtpById(createdRecordId).catch(() => { });
+    // For primary login, asyncDispatch returns immediately (<400ms) while email sends in background.
+    // For resendOtp, we await delivery and surface real errors instead of silently faking success.
+    const emailPayload = {
+      to: normalizedEmail,
+      recipientName,
+      otp: plainOtp,
+      purpose: otpType,
+      expiresInMinutes: 10,
+    };
+
+    if (options?.asyncDispatch) {
+      void emailService
+        .sendOtpEmail(emailPayload)
+        .then((res) => {
+          if (!res.sent) {
+            console.error('[OtpService] Background OTP email dispatch failed:', res.error || 'Unknown error');
+          }
+        })
+        .catch((err) => {
+          console.error('[OtpService] Background OTP email error:', err?.message || err);
+        });
+    } else {
+      try {
+        const mailRes = await emailService.sendOtpEmail(emailPayload);
+        if (!mailRes.sent) {
+          if (createdRecordId) {
+            await this.otpRepo.deleteOtpById(createdRecordId).catch(() => { });
+          }
+          console.error('[OtpService] OTP email dispatch returned sent=false:', mailRes.error);
+          throw new AppError('Could not deliver the verification email right now. Please try again shortly.', 502);
+        }
+      } catch (emailErr: any) {
+        if (emailErr instanceof AppError) throw emailErr;
+        if (createdRecordId) {
+          await this.otpRepo.deleteOtpById(createdRecordId).catch(() => { });
+        }
+        console.error('[OtpService] Failed to dispatch OTP email:', emailErr);
+        throw new AppError('Failed to dispatch verification code. Please try again.', 500);
       }
-      console.error('[OtpService] Failed to dispatch OTP email:', emailErr);
-      throw new AppError('Failed to dispatch authentication code. Please try again.', 500);
     }
 
     const masked = maskEmail(normalizedEmail);
