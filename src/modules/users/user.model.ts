@@ -2,6 +2,7 @@ import mongoose, { Schema, Model } from 'mongoose';
 import bcrypt from 'bcryptjs';
 import { BCRYPT_SALT_ROUNDS } from '../../shared/config/utils.js';
 import { IUserDocument, UserRole, UserStatus } from './user.interface.js';
+import { normalizeRole } from '../../shared/utils/index.js';
 
 export type { IUserDocument } from './user.interface.js';
 export interface IUserModel extends Model<IUserDocument> { }
@@ -41,15 +42,12 @@ const userSchema = new Schema<IUserDocument>(
     role: {
       type: String,
       enum: {
-        values: ['ADMIN', 'STAFF', 'SUPERADMIN', 'MANAGER', 'admin', 'staff', 'superadmin', 'manager'],
-        message: "Role must strictly be 'ADMIN' or 'STAFF'",
+        values: ['ADMIN', 'STAFF', 'SUPERADMIN', 'MANAGER', 'OWNER', 'admin', 'staff', 'superadmin', 'manager', 'owner'],
+        message: "Role must be 'Owner' (ADMIN/OWNER) or 'Manager' (STAFF/MANAGER)",
       },
       default: 'STAFF',
-      set: (val: string) => {
-        if (!val) return 'STAFF';
-        const upper = val.toUpperCase().trim();
-        return upper === 'STAFF' ? 'STAFF' : 'ADMIN';
-      },
+      // Normalize legacy and display aliases: OWNER/ADMIN -> 'ADMIN', MANAGER/STAFF -> 'STAFF'
+      set: (val: string) => (val ? normalizeRole(val) : 'STAFF'),
       required: true,
     },
     status: {

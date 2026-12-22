@@ -28,6 +28,25 @@ export interface AuthenticatedRequest extends Request {
   user?: AuthenticatedUser;
 }
 
+// Short-TTL in-memory auth user cache (15s) to cut MongoDB round-trips on burst dashboard API calls.
+// Automatically invalidated on logout, password reset, or role/status updates.
+interface CachedAuthEntry {
+  user: AuthenticatedUser;
+  tokenVersion: number;
+  expiresAt: number;
+}
+const AUTH_CACHE_TTL_MS = 15_000;
+const AUTH_CACHE_MAX_SIZE = 1000;
+const authUserCache = new Map<string, CachedAuthEntry>();
+
+export function invalidateAuthUserCache(userId?: string): void {
+  if (!userId) {
+    authUserCache.clear();
+    return;
+  }
+  authUserCache.delete(String(userId));
+}
+
 /**
  * Extract JWT token from Authorization header or signed/unsigned cookies
  */
@@ -67,18 +86,29 @@ export const requireAuth = catchAsync(
     let decoded: { id: string; role: string; email?: string; username?: string; tokenVersion?: number };
     try {
       decoded = jwt.verify(token, JWT_ACCESS_SECRET) as any;
-    } catch (err: any) {
-      // Fallback try with generic JWT_SECRET if access secret differed
+    } catch {
+      // Fail-closed in production: only allow generic JWT_SECRET fallback outside production
+      if (process.env.NODE_ENV === 'production') {
+        return next(new AppError('Your session has expired. Please sign in again.', 401));
+      }
       try {
         decoded = jwt.verify(token, JWT_SECRET) as any;
       } catch {
-        return next(new AppError('Invalid or expired authentication session. Please sign in again.', 401));
+        return next(new AppError('Your session has expired. Please sign in again.', 401));
       }
     }
 
-    // 1. Fetch user from MongoDB Atlas (lean projection for low latency per request)
+    // 1. Check short-TTL in-memory cache first for fast authenticated API responses
     let dbUser: any = null;
-    if (mongoose.connection.readyState === 1 && decoded.id) {
+    let matchedUser: AuthenticatedUser | undefined;
+    let currentTokenVersion = 0;
+
+    const cacheKey = decoded.id ? String(decoded.id) : '';
+    const cached = cacheKey ? authUserCache.get(cacheKey) : undefined;
+    if (cached && cached.expiresAt > Date.now()) {
+      matchedUser = cached.user;
+      currentTokenVersion = cached.tokenVersion;
+    } else if (mongoose.connection.readyState === 1 && decoded.id) {
       try {
         dbUser = await userRepository.findAuthLeanById(decoded.id);
         if (!dbUser && decoded.email) {
@@ -89,11 +119,8 @@ export const requireAuth = catchAsync(
       }
     }
 
-    // Fallback sync with in-memory store if DB lookup returned null
-    let matchedUser: AuthenticatedUser | undefined;
-    let currentTokenVersion = 0;
-
-    if (dbUser) {
+    // Populate matchedUser from DB or local store if not served from cache
+    if (!matchedUser && dbUser) {
       matchedUser = {
         id: String(dbUser._id),
         name: dbUser.name,
@@ -103,7 +130,16 @@ export const requireAuth = catchAsync(
         status: dbUser.status,
       };
       currentTokenVersion = dbUser.tokenVersion || 0;
-    } else {
+      if (authUserCache.size >= AUTH_CACHE_MAX_SIZE) {
+        const oldestKey = authUserCache.keys().next().value;
+        if (oldestKey) authUserCache.delete(oldestKey);
+      }
+      authUserCache.set(String(dbUser._id), {
+        user: matchedUser,
+        tokenVersion: currentTokenVersion,
+        expiresAt: Date.now() + AUTH_CACHE_TTL_MS,
+      });
+    } else if (!matchedUser) {
       const storeUser = db.getState().users.find(
         (u) =>
           u.id === decoded.id ||

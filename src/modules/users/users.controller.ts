@@ -19,7 +19,7 @@ export const createUser = catchAsync(async (req: AuthenticatedRequest, res: Resp
   const user = await usersService.createUser(req.body, req.user!);
   res.status(201).json({
     success: true,
-    message: 'Staff/Administrative user account created successfully.',
+    message: 'Owner/Manager account created successfully.',
     user,
   });
 });
@@ -39,7 +39,7 @@ export const updateUserRole = catchAsync(async (req: AuthenticatedRequest, res: 
   const user = await usersService.updateUserRole(id, req.body.role, req.user!);
   res.status(200).json({
     success: true,
-    message: `User role changed to '${req.body.role}' successfully.`,
+    message: `User role updated to '${user.role === 'STAFF' ? 'Manager' : 'Owner'}' successfully.`,
     user,
   });
 });

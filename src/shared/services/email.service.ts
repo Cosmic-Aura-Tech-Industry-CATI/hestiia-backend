@@ -91,6 +91,10 @@ export class EmailService {
           text: payload.text,
           html: payload.html,
         }),
+        // Prevent Resend DNS/network stalls from hanging backend auth requests
+        signal: typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+          ? AbortSignal.timeout(8000)
+          : undefined,
       });
 
       const data = (await response.json()) as any;
