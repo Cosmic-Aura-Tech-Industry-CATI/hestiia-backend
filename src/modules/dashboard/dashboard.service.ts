@@ -209,8 +209,14 @@ export const dashboardService = {
           salesTrend,
           statusDistribution,
           popularItems: popularItemsAggregation as PopularItem[],
-          recentOrders: recentOrdersDocs,
-          recentBookings: recentBookingsDocs,
+          recentOrders: (recentOrdersDocs || []).map((doc: any) => ({
+            ...doc,
+            id: doc?._id ? String(doc._id) : doc?.id,
+          })),
+          recentBookings: (recentBookingsDocs || []).map((doc: any) => ({
+            ...doc,
+            id: doc?._id ? String(doc._id) : doc?.id,
+          })),
         };
 
         await cache.set('dashboard_overview_v1', overviewPayload, 15).catch(() => {});
