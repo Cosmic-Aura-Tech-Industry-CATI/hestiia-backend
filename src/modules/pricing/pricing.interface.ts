@@ -37,6 +37,8 @@ export interface BillQuoteRequest {
   fulfillmentType?: 'delivery' | 'dine-in' | 'pickup';
   couponCode?: string;
   pincode?: string;
+  customerLat?: number;
+  customerLng?: number;
   loyaltyPointsToRedeem?: number;
   phone?: string;
   customerPhone?: string;
@@ -49,6 +51,9 @@ export interface BillQuoteBreakdown {
   packagingChargePaise: number;
   deliveryFee: number;
   deliveryFeePaise: number;
+  distanceKm?: number;
+  isFreeDelivery?: boolean;
+  deliveryChargeReason?: string;
   discount: number;
   discountPaise: number;
   appliedCoupon?: string;

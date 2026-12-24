@@ -14,6 +14,11 @@ import { db } from '../../shared/config/db.js';
 import type { Invoice, Payment } from '../../shared/config/store.js';
 import { AppError } from '../../shared/utils/appError.js';
 import { escapeRegex } from '../../shared/utils/index.js';
+import {
+  isValidCoordinates,
+  calculateRoadDistanceKm,
+  calculateDeliveryFeeByDistance,
+} from '../../shared/utils/distance.js';
 import { emailService } from '../../shared/services/email.service.js';
 import { paymentConfig } from '../../config/payment.js';
 import { logger } from '../../config/logger.js';
@@ -225,6 +230,9 @@ export const ordersService = {
       customerPhone,
       customerEmail,
       deliveryAddress,
+      deliveryLocation,
+      customerLat,
+      customerLng,
       fulfillmentType = 'delivery',
       items,
       paymentMethod = 'upi',
@@ -433,8 +441,19 @@ export const ordersService = {
 
     // 3. Integer Arithmetic for Financial Integrity (paise)
     const taxRatePercent = Number(taxConfig?.totalTaxPercent ?? liveSettings.taxRatePercent ?? 5);
-    const deliveryInPaise =
-      normalizedFulfillment === 'delivery' ? Math.round((Number(liveSettings.deliveryFee) || 0) * 100) : 0;
+    const resolvedLat = deliveryLocation?.lat ?? customerLat;
+    const resolvedLng = deliveryLocation?.lng ?? customerLng;
+    let deliveryInPaise = 0;
+    let computedDistanceKm: number | undefined;
+    if (normalizedFulfillment === 'delivery') {
+      if (isValidCoordinates(resolvedLat, resolvedLng)) {
+        computedDistanceKm = calculateRoadDistanceKm(Number(resolvedLat), Number(resolvedLng));
+        const feeResult = calculateDeliveryFeeByDistance(computedDistanceKm);
+        deliveryInPaise = Math.round(feeResult.deliveryFee * 100);
+      } else {
+        deliveryInPaise = Math.round((Number(liveSettings.deliveryFee) || 0) * 100);
+      }
+    }
     const deliveryCharge = deliveryInPaise / 100;
 
     let discountInPaise = 0;

@@ -7,6 +7,11 @@ import { offersService } from '../offers/offers.service.js';
 import { deliveryService } from '../delivery/delivery.service.js';
 import { taxService } from '../tax/tax.service.js';
 import { escapeRegex } from '../../shared/utils/index.js';
+import {
+  isValidCoordinates,
+  calculateRoadDistanceKm,
+  calculateDeliveryFeeByDistance,
+} from '../../shared/utils/distance.js';
 import { BadRequestError, NotFoundError } from '../../shared/errors/index.js';
 import type {
   IPricingRule,
@@ -203,28 +208,45 @@ export const pricingService = {
     // Ensure discount does not exceed subtotal + packaging
     discountPaise = Math.min(subtotalPaise + packagingPaise, discountPaise);
 
-    // 5. Delivery Fee Calculation
+    // 5. Delivery Fee Calculation (Distance-based FREE within 2 km, ₹10/km beyond 2 km)
     let deliveryFeePaise = 0;
+    let distanceKm: number | undefined;
+    let isFreeDelivery = false;
+    let deliveryChargeReason: string | undefined;
+
     if (fulfillmentType === 'delivery') {
-      let baseFee = 40;
-      if (req.pincode) {
-        try {
-          const serviceability = await deliveryService.checkServiceability(req.pincode);
-          if (serviceability.serviceable) {
-            baseFee = serviceability.deliveryFee;
-          }
-        } catch {}
+      if (isValidCoordinates(req.customerLat, req.customerLng)) {
+        const computedDist = calculateRoadDistanceKm(Number(req.customerLat), Number(req.customerLng));
+        const feeResult = calculateDeliveryFeeByDistance(computedDist);
+        distanceKm = feeResult.distanceKm;
+        isFreeDelivery = feeResult.isFreeDelivery;
+        deliveryChargeReason = feeResult.reason;
+        deliveryFeePaise = Math.round(feeResult.deliveryFee * 100);
       } else {
-        try {
-          if (mongoose.connection.readyState === 1) {
-            const settings = await Setting.findOne().lean();
-            if (settings?.deliveryFee !== undefined) {
-              baseFee = settings.deliveryFee;
+        let baseFee = 40;
+        if (req.pincode) {
+          try {
+            const serviceability = await deliveryService.checkServiceability(req.pincode);
+            if (serviceability.serviceable) {
+              baseFee = serviceability.deliveryFee;
             }
-          }
-        } catch {}
+          } catch {}
+        } else {
+          try {
+            if (mongoose.connection.readyState === 1) {
+              const settings = await Setting.findOne().lean();
+              if (settings?.deliveryFee !== undefined) {
+                baseFee = settings.deliveryFee;
+              }
+            }
+          } catch {}
+        }
+        deliveryFeePaise = Math.round(baseFee * 100);
+        deliveryChargeReason = 'Default delivery charge (share location to check FREE 2 km delivery)';
       }
-      deliveryFeePaise = Math.round(baseFee * 100);
+    } else {
+      isFreeDelivery = true;
+      deliveryChargeReason = 'No delivery fee for pickup / dine-in';
     }
 
     // 6. Taxable Base Calculation (exclude MRP items which are already tax-inclusive)
@@ -260,6 +282,9 @@ export const pricingService = {
       packagingChargePaise: packagingPaise,
       deliveryFee: deliveryFeePaise / 100,
       deliveryFeePaise,
+      distanceKm,
+      isFreeDelivery,
+      deliveryChargeReason,
       discount: discountPaise / 100,
       discountPaise,
       appliedCoupon,
