@@ -470,7 +470,7 @@ export const deliveryService = {
       throw new NotFoundError(`Delivery record for Order #${cleanOrderNumber} not found`);
     }
 
-    if (deliveryDoc.otp && deliveryDoc.otp !== cleanOtp) {
+    if (!deliveryDoc.otp || deliveryDoc.otp !== cleanOtp) {
       throw new BadRequestError('Invalid Delivery OTP. Please verify with customer.');
     }
 
