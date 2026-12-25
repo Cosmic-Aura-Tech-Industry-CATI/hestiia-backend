@@ -146,6 +146,13 @@ export const deliveryService = {
     if (!orderDoc) {
       throw new NotFoundError(`Order #${cleanOrderNumber} not found`);
     }
+    const statusLower = String(orderDoc.orderStatus || '').toLowerCase();
+    if (statusLower === 'pending') {
+      throw new BadRequestError('Please confirm the order before assigning a delivery rider.');
+    }
+    if (statusLower === 'cancelled' || statusLower === 'completed') {
+      throw new BadRequestError(`Cannot assign a delivery rider to a ${statusLower} order.`);
+    }
 
     // Generate cryptographically random 4-digit customer delivery confirmation OTP
     const deliveryOtp = crypto.randomInt(1000, 10000).toString();
@@ -498,24 +505,30 @@ export const deliveryService = {
     const isStaffCaller = ['ADMIN', 'SUPERADMIN', 'MANAGER', 'STAFF'].includes(
       String(ctx?.user?.role || '').toUpperCase()
     );
-    const stripOtp = (record: any) => {
+    const formatTracking = (record: any) => {
       if (!record) return record;
-      const { otp: _otp, __v: _v, _id, assignedBy, ...rest } = record;
+      const { otp, __v: _v, _id, assignedBy, ...rest } = record;
+      const isActiveDelivery = ['assigned', 'picked_up', 'on_the_way'].includes(
+        String(rest.trackingStatus || '').toLowerCase()
+      );
       return {
         ...rest,
         id: _id ? String(_id) : rest.id,
+        ...(isActiveDelivery && otp ? { otp } : {}),
         ...(isStaffCaller && assignedBy !== undefined ? { assignedBy } : {}),
       };
     };
 
     if (mongoose.connection.readyState === 1) {
       try {
-        const item = await DeliveryAssignment.findOne({ orderNumber: cleanOrderNumber }).lean();
+        const item = await DeliveryAssignment.findOne({ orderNumber: cleanOrderNumber })
+          .select('+otp')
+          .lean();
         if (item) {
           if (ctx && !orderDoc) {
             authorizeOrderAccess(item, ctx);
           }
-          return stripOtp(item);
+          return formatTracking(item);
         }
       } catch (err: any) {
         console.warn(`[DeliveryService] Mongo findOne error: ${err?.message}`);
@@ -544,7 +557,7 @@ export const deliveryService = {
     if (ctx && !orderDoc) {
       authorizeOrderAccess(memoryItem, ctx);
     }
-    return stripOtp(memoryItem);
+    return formatTracking(memoryItem);
   },
 
   /**
