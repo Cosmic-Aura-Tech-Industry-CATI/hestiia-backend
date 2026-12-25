@@ -13,6 +13,7 @@ import { generateUniqueUpiTransactionRef } from '../../shared/utils/upi.js';
 import { db } from '../../shared/config/db.js';
 import type { Invoice, Payment } from '../../shared/config/store.js';
 import { AppError } from '../../shared/utils/appError.js';
+import { DeliveryAssignment } from '../delivery/delivery.model.js';
 import { escapeRegex } from '../../shared/utils/index.js';
 import {
   isValidCoordinates,
@@ -871,6 +872,33 @@ export const ordersService = {
     }
     if (orderDoc.orderStatus === 'completed') {
       throw new AppError('Cannot update status of an already completed order.', 400);
+    }
+
+    // Strict lifecycle guard: block skipping straight from pending to out_for_delivery
+    const allowedTransitions: Record<string, string[]> = {
+      pending: ['confirmed', 'cancelled'],
+      confirmed: ['preparing', 'ready_for_pickup', 'out_for_delivery', 'cancelled'],
+      preparing: ['ready_for_pickup', 'out_for_delivery', 'cancelled'],
+      ready_for_pickup: ['out_for_delivery', 'completed', 'cancelled'],
+      out_for_delivery: ['completed', 'cancelled'],
+    };
+    const allowedNext = allowedTransitions[orderDoc.orderStatus] || [];
+    if (status !== orderDoc.orderStatus && !allowedNext.includes(status)) {
+      throw new AppError(
+        `Invalid transition from "${orderDoc.orderStatus}" to "${status}". Confirm the order first.`,
+        400
+      );
+    }
+
+    // Require an assigned delivery rider before dispatching a delivery order
+    if (orderDoc.fulfillmentType === 'delivery' && status === 'out_for_delivery') {
+      let assignment: any = null;
+      if (mongoose.connection.readyState === 1) {
+        assignment = await DeliveryAssignment.findOne({ orderNumber: orderDoc.orderNumber }).lean();
+      }
+      if (!assignment?.riderName?.trim() || !assignment?.riderPhone?.trim()) {
+        throw new AppError('Please assign a delivery rider before dispatching this order.', 400);
+      }
     }
 
     const now = new Date();
