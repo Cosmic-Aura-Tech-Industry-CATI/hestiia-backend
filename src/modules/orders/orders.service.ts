@@ -7,7 +7,6 @@ import { MenuItem } from '../menu/menu.model.js';
 import { customersService } from '../customers/customers.service.js';
 import { restaurantService } from '../restaurant/restaurant.service.js';
 import { taxService } from '../tax/tax.service.js';
-import { offersService } from '../offers/offers.service.js';
 import { buildUpiQrUri } from '../payments/payments.service.js';
 import { generateUniqueUpiTransactionRef } from '../../shared/utils/upi.js';
 import { db } from '../../shared/config/db.js';
@@ -19,6 +18,7 @@ import {
   isValidCoordinates,
   calculateRoadDistanceKm,
   calculateDeliveryFeeByDistance,
+  geocodeAddress,
 } from '../../shared/utils/distance.js';
 import { emailService } from '../../shared/services/email.service.js';
 import { paymentConfig } from '../../config/payment.js';
@@ -237,7 +237,6 @@ export const ordersService = {
       fulfillmentType = 'delivery',
       items,
       paymentMethod = 'upi',
-      couponCode,
       notes,
       idempotencyKey,
     } = data;
@@ -447,9 +446,30 @@ export const ordersService = {
     let deliveryInPaise = 0;
     let computedDistanceKm: number | undefined;
     if (normalizedFulfillment === 'delivery') {
-      if (isValidCoordinates(resolvedLat, resolvedLng)) {
-        computedDistanceKm = calculateRoadDistanceKm(Number(resolvedLat), Number(resolvedLng));
-        const feeResult = calculateDeliveryFeeByDistance(computedDistanceKm);
+      const freeRadiusKm = Math.max(0, Number(liveSettings.freeDeliveryRadiusKm ?? 2));
+      const extraKmCharge = Math.max(0, Number(liveSettings.extraKmDeliveryCharge ?? 10));
+      const roadMultiplier = Number(liveSettings.roadDistanceMultiplier ?? 1.25);
+      let effectiveLat = resolvedLat;
+      let effectiveLng = resolvedLng;
+
+      if (!isValidCoordinates(effectiveLat, effectiveLng)) {
+        const pinMatch = String(deliveryAddress || '').match(/\b(\d{6})\b/);
+        const geo = await geocodeAddress(deliveryAddress, pinMatch?.[1]);
+        if (geo) {
+          effectiveLat = geo.lat;
+          effectiveLng = geo.lng;
+        }
+      }
+
+      if (isValidCoordinates(effectiveLat, effectiveLng)) {
+        computedDistanceKm = calculateRoadDistanceKm(
+          Number(effectiveLat),
+          Number(effectiveLng),
+          undefined,
+          undefined,
+          roadMultiplier
+        );
+        const feeResult = calculateDeliveryFeeByDistance(computedDistanceKm, freeRadiusKm, extraKmCharge);
         deliveryInPaise = Math.round(feeResult.deliveryFee * 100);
       } else {
         deliveryInPaise = Math.round((Number(liveSettings.deliveryFee) || 0) * 100);
@@ -457,18 +477,8 @@ export const ordersService = {
     }
     const deliveryCharge = deliveryInPaise / 100;
 
-    let discountInPaise = 0;
-    let discountAmount = 0;
-    const cleanCouponCode = couponCode ? String(couponCode).trim().toUpperCase() : '';
-    if (cleanCouponCode) {
-      const couponResult = await offersService.validateAndCalculateDiscount(
-        cleanCouponCode,
-        calculatedSubtotalPaise,
-        normalizedFulfillment
-      );
-      discountInPaise = couponResult.discountPaise;
-      discountAmount = couponResult.discountAmount;
-    }
+    const discountInPaise = 0;
+    const discountAmount = 0;
 
     const taxableSubtotalPaise = Math.max(0, taxableItemsSubtotalPaise - discountInPaise);
     const taxInPaise = Math.round((taxableSubtotalPaise * taxRatePercent) / 100);
@@ -582,10 +592,6 @@ export const ordersService = {
         createdAt: now.toISOString(),
         updatedAt: now.toISOString(),
       });
-    }
-
-    if (cleanCouponCode) {
-      offersService.recordOfferUsage(cleanCouponCode).catch(() => {});
     }
 
     const trackingToken = generateOrderAccessToken(orderNumber);

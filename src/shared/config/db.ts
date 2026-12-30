@@ -21,13 +21,6 @@ export { PartyInquiry, type IPartyInquiryDocument } from '../../modules/party/pa
 export { Cart, type ICartDocument } from '../../modules/cart/cart.model.js';
 export { Contact, type IContactDocument } from '../../modules/contact/contact.model.js';
 export { DeliveryAssignment, type IDeliveryAssignmentDocument } from '../../modules/delivery/delivery.model.js';
-export {
-  LoyaltyAccount,
-  type ILoyaltyAccountDocument,
-  LoyaltyTransaction,
-  type ILoyaltyTransactionDocument,
-} from '../../modules/loyalty/loyalty.model.js';
-export { Offer, type IOfferDocument } from '../../modules/offers/offer.model.js';
 export { PricingRule, type IPricingRuleDocument } from '../../modules/pricing/pricing.model.js';
 
 let isConnected = false;

@@ -193,7 +193,7 @@ export const bookingsService = {
     ref: string,
     ctx?: { user?: { role?: string; phone?: string }; phone?: string; trackingToken?: string }
   ): Promise<BookingConfirmationDTO> {
-    const cleanRef = String(ref || '').trim();
+    const cleanRef = String(ref || '').trim().replace(/^#/, '').trim();
     let found: any = null;
 
     if (mongoose.Types.ObjectId.isValid(cleanRef)) {
@@ -242,6 +242,41 @@ export const bookingsService = {
       confirmedAt: found.confirmedAt ? found.confirmedAt.toISOString() : undefined,
       createdAt: found.createdAt.toISOString(),
     };
+  },
+
+  /**
+   * 2b. Public Lookup by Phone Number (returns latest 5 bookings — safe public fields only, no internal staff notes)
+   */
+  async getBookingsByPhone(rawPhone: string): Promise<BookingConfirmationDTO[]> {
+    const tail = normalizePhoneTail(rawPhone);
+    if (!tail || tail.length < 10) {
+      throw new AppError('Please enter a valid 10-digit mobile number.', 400);
+    }
+
+    const docs = await Booking.find({
+      phone: { $regex: `${escapeRegex(tail)}$` },
+    })
+      .sort({ createdAt: -1 })
+      .limit(5)
+      .lean();
+
+    return docs.map((found: any) => ({
+      id: found._id.toString(),
+      bookingRef: found.bookingRef || `HST-TB-RES-${found._id.toString().slice(-4)}`,
+      customerName: found.customerName,
+      phone: found.phone,
+      date: found.date,
+      time: found.time,
+      guests: found.guests,
+      occasion: found.occasion,
+      specialRequests: found.specialRequests || undefined,
+      status: found.status,
+      allocatedTable: found.allocatedTable || undefined,
+      holdPolicy: found.holdPolicy || RESTAURANT_PROFILE.holdPolicy,
+      restaurantDetails: RESTAURANT_PROFILE,
+      confirmedAt: found.confirmedAt ? found.confirmedAt.toISOString() : undefined,
+      createdAt: found.createdAt ? found.createdAt.toISOString() : new Date().toISOString(),
+    }));
   },
 
   /**

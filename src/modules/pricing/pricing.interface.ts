@@ -35,11 +35,9 @@ export interface BillQuoteItem {
 export interface BillQuoteRequest {
   items: BillQuoteItem[];
   fulfillmentType?: 'delivery' | 'dine-in' | 'pickup';
-  couponCode?: string;
   pincode?: string;
   customerLat?: number;
   customerLng?: number;
-  loyaltyPointsToRedeem?: number;
   phone?: string;
   customerPhone?: string;
 }
@@ -54,9 +52,10 @@ export interface BillQuoteBreakdown {
   distanceKm?: number;
   isFreeDelivery?: boolean;
   deliveryChargeReason?: string;
+  freeDeliveryRadiusKm?: number;
+  extraKmDeliveryCharge?: number;
   discount: number;
   discountPaise: number;
-  appliedCoupon?: string;
   taxableAmount: number;
   taxableAmountPaise: number;
   cgst: number;

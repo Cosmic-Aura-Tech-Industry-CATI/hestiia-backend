@@ -7,6 +7,7 @@ const router = Router();
 
 // 1. Public Endpoints (Static routes first)
 router.get('/serviceability', controller.checkServiceability);
+router.get('/geocode', controller.geocodeLocation);
 router.get('/zones', controller.getDeliveryZones);
 router.get('/status', controller.getStatus);
 
