@@ -13,6 +13,25 @@ export const createInquiry = catchAsync(async (req: Request, res: Response) => {
   });
 });
 
+export const getMyInquiriesByPhone = catchAsync(async (req: Request, res: Response) => {
+  const phone = typeof req.query.phone === 'string' ? req.query.phone : '';
+  const inquiries = await partyService.getInquiriesByPhone(phone);
+  res.status(200).json({
+    success: true,
+    count: inquiries.length,
+    inquiries,
+  });
+});
+
+export const trackInquiryById = catchAsync(async (req: Request, res: Response) => {
+  const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+  const inquiry = await partyService.getPublicInquiryById(String(id));
+  res.status(200).json({
+    success: true,
+    inquiry,
+  });
+});
+
 export const getAdminInquiries = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
   const result = await partyService.getAdminInquiries(req.query);
   res.status(200).json({ success: true, ...result });

@@ -136,11 +136,6 @@ const cartSchema = new Schema<ICartDocument>(
       default: 0,
       min: 0,
     },
-    appliedCoupon: {
-      type: String,
-      trim: true,
-      default: '',
-    },
     expiresAt: {
       type: Date,
       required: true,

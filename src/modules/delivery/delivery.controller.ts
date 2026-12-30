@@ -2,12 +2,64 @@ import { Request, Response } from 'express';
 import { catchAsync } from '../../shared/utils/catchAsync.js';
 import { sendSuccess, sendCreated } from '../../shared/responses/index.js';
 import { deliveryService } from './delivery.service.js';
+import { Setting } from '../settings/setting.model.js';
+import {
+  geocodeAddress,
+  calculateRoadDistanceKm,
+  calculateDeliveryFeeByDistance,
+} from '../../shared/utils/distance.js';
+import mongoose from 'mongoose';
 
 export const checkServiceability = catchAsync(async (req: Request, res: Response) => {
   const pincode = req.query.pincode || req.body?.pincode;
   const address = req.query.address || req.body?.address;
   const result = await deliveryService.checkServiceability(pincode as string, address as string);
   sendSuccess(res, result);
+});
+
+export const geocodeLocation = catchAsync(async (req: Request, res: Response) => {
+  const address = typeof req.query.address === 'string' ? req.query.address.trim() : '';
+  const pincode = typeof req.query.pincode === 'string' ? req.query.pincode.trim() : '';
+
+  let liveSettings: any = null;
+  if (mongoose.connection.readyState === 1) {
+    try {
+      liveSettings = await Setting.findOne().lean();
+    } catch {}
+  }
+  const freeRadiusKm = Math.max(0, Number(liveSettings?.freeDeliveryRadiusKm ?? 2));
+  const extraKmCharge = Math.max(0, Number(liveSettings?.extraKmDeliveryCharge ?? 10));
+  const roadMultiplier = Number(liveSettings?.roadDistanceMultiplier ?? 1.25);
+  const defaultFee = Math.max(0, Number(liveSettings?.deliveryFee ?? 40));
+
+  const geo = await geocodeAddress(address, pincode);
+  if (!geo) {
+    sendSuccess(res, {
+      found: false,
+      deliveryFee: defaultFee,
+      freeDeliveryRadiusKm: freeRadiusKm,
+      extraKmDeliveryCharge: extraKmCharge,
+      isFreeDelivery: defaultFee === 0,
+      reason: `Could not auto-detect exact distance — using default fee ₹${defaultFee}`,
+    });
+    return;
+  }
+
+  const distanceKm = calculateRoadDistanceKm(geo.lat, geo.lng, undefined, undefined, roadMultiplier);
+  const feeResult = calculateDeliveryFeeByDistance(distanceKm, freeRadiusKm, extraKmCharge);
+
+  sendSuccess(res, {
+    found: true,
+    lat: geo.lat,
+    lng: geo.lng,
+    displayName: geo.displayName,
+    distanceKm: feeResult.distanceKm,
+    deliveryFee: feeResult.deliveryFee,
+    isFreeDelivery: feeResult.isFreeDelivery,
+    freeDeliveryRadiusKm: freeRadiusKm,
+    extraKmDeliveryCharge: extraKmCharge,
+    reason: feeResult.reason,
+  });
 });
 
 export const assignRider = catchAsync(async (req: Request, res: Response) => {

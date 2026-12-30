@@ -2,8 +2,6 @@ import mongoose from 'mongoose';
 import { PricingRule, type IPricingRuleDocument } from './pricing.model.js';
 import { Setting } from '../settings/setting.model.js';
 import { MenuItem } from '../menu/menu.model.js';
-import { LoyaltyAccount } from '../loyalty/loyalty.model.js';
-import { offersService } from '../offers/offers.service.js';
 import { deliveryService } from '../delivery/delivery.service.js';
 import { taxService } from '../tax/tax.service.js';
 import { escapeRegex } from '../../shared/utils/index.js';
@@ -161,54 +159,27 @@ export const pricingService = {
       itemCount += qty;
     }
 
+    // Load unified Restaurant Settings (Single Source of Truth)
+    let liveSettings: any = null;
+    if (mongoose.connection.readyState === 1) {
+      try {
+        liveSettings = await Setting.findOne().lean();
+      } catch {}
+    }
+    const packagingFeeInr = Math.max(0, Number(liveSettings?.packagingCharge ?? 25));
+    const freeRadiusKm = Math.max(0, Number(liveSettings?.freeDeliveryRadiusKm ?? 2));
+    const extraKmCharge = Math.max(0, Number(liveSettings?.extraKmDeliveryCharge ?? 10));
+    const roadMultiplier = Number(liveSettings?.roadDistanceMultiplier ?? 1.25);
+    const serviceChargePercent = Math.max(0, Number(liveSettings?.serviceChargePercent ?? 0));
+    const defaultDeliveryFeeInr = Math.max(0, Number(liveSettings?.deliveryFee ?? 40));
+
     // 2. Packaging Surcharge (Delivery and Takeaway orders)
     let packagingPaise = 0;
     if (['delivery', 'pickup'].includes(fulfillmentType)) {
-      packagingPaise = Math.round(25 * 100); // Standard ₹25 packaging
+      packagingPaise = Math.round(packagingFeeInr * 100);
     }
 
-    // 3. Promotional Coupon / Discount Calculation
-    let discountPaise = 0;
-    let appliedCoupon: string | undefined = undefined;
-
-    if (req.couponCode && req.couponCode.trim()) {
-      try {
-        const offerResult = await offersService.validateAndCalculateDiscount(
-          req.couponCode.trim(),
-          subtotalPaise,
-          fulfillmentType
-        );
-        discountPaise = offerResult.discountPaise;
-        appliedCoupon = offerResult.code;
-      } catch (err: any) {
-        throw new BadRequestError(err.message || 'Invalid coupon applied');
-      }
-    }
-
-    // 4. Loyalty Points Redemption Discount (verified against LoyaltyAccount; 1 point = ₹0.50 = 50 paise)
-    if (req.loyaltyPointsToRedeem && req.loyaltyPointsToRedeem > 0) {
-      const pointsRequested = Math.floor(Number(req.loyaltyPointsToRedeem));
-      if (!Number.isFinite(pointsRequested) || pointsRequested <= 0) {
-        throw new BadRequestError('Loyalty points to redeem must be a positive integer.');
-      }
-      const phone = String(req.customerPhone || req.phone || '').trim();
-      if (!phone) {
-        throw new BadRequestError('Phone number is required to validate loyalty points redemption.');
-      }
-      if (mongoose.connection.readyState === 1) {
-        const account = await LoyaltyAccount.findOne({ phone }).select('currentPoints').lean();
-        if (!account || account.currentPoints < pointsRequested) {
-          throw new BadRequestError('Insufficient loyalty points balance for this redemption.');
-        }
-      }
-      const loyaltyDiscountPaise = Math.round(pointsRequested * 50);
-      discountPaise += loyaltyDiscountPaise;
-    }
-
-    // Ensure discount does not exceed subtotal + packaging
-    discountPaise = Math.min(subtotalPaise + packagingPaise, discountPaise);
-
-    // 5. Delivery Fee Calculation (Distance-based FREE within 2 km, ₹10/km beyond 2 km)
+    // 3. Delivery Fee Calculation (Distance-based FREE within freeRadiusKm, ₹extraKmCharge/km beyond)
     let deliveryFeePaise = 0;
     let distanceKm: number | undefined;
     let isFreeDelivery = false;
@@ -216,14 +187,20 @@ export const pricingService = {
 
     if (fulfillmentType === 'delivery') {
       if (isValidCoordinates(req.customerLat, req.customerLng)) {
-        const computedDist = calculateRoadDistanceKm(Number(req.customerLat), Number(req.customerLng));
-        const feeResult = calculateDeliveryFeeByDistance(computedDist);
+        const computedDist = calculateRoadDistanceKm(
+          Number(req.customerLat),
+          Number(req.customerLng),
+          undefined,
+          undefined,
+          roadMultiplier
+        );
+        const feeResult = calculateDeliveryFeeByDistance(computedDist, freeRadiusKm, extraKmCharge);
         distanceKm = feeResult.distanceKm;
         isFreeDelivery = feeResult.isFreeDelivery;
         deliveryChargeReason = feeResult.reason;
         deliveryFeePaise = Math.round(feeResult.deliveryFee * 100);
       } else {
-        let baseFee = 40;
+        let baseFee = defaultDeliveryFeeInr;
         if (req.pincode) {
           try {
             const serviceability = await deliveryService.checkServiceability(req.pincode);
@@ -231,18 +208,10 @@ export const pricingService = {
               baseFee = serviceability.deliveryFee;
             }
           } catch {}
-        } else {
-          try {
-            if (mongoose.connection.readyState === 1) {
-              const settings = await Setting.findOne().lean();
-              if (settings?.deliveryFee !== undefined) {
-                baseFee = settings.deliveryFee;
-              }
-            }
-          } catch {}
         }
         deliveryFeePaise = Math.round(baseFee * 100);
-        deliveryChargeReason = 'Default delivery charge (share location to check FREE 2 km delivery)';
+        isFreeDelivery = baseFee === 0;
+        deliveryChargeReason = `Default delivery charge (share location to check FREE ${freeRadiusKm} km delivery)`;
       }
     } else {
       isFreeDelivery = true;
@@ -251,7 +220,7 @@ export const pricingService = {
 
     // 6. Taxable Base Calculation (exclude MRP items which are already tax-inclusive)
     const taxableItemsPaise = Math.max(0, subtotalPaise - mrpSubtotalPaise);
-    const taxablePaise = Math.max(0, taxableItemsPaise + packagingPaise - discountPaise);
+    const taxablePaise = Math.max(0, taxableItemsPaise + packagingPaise);
 
     // 7. Dynamic Taxes via TaxService (CGST + SGST)
     const taxConfig = await taxService.getConfig();
@@ -259,14 +228,10 @@ export const pricingService = {
     const sgstPaise = Math.round((taxablePaise * taxConfig.sgstPercent) / 100);
     const totalTaxPaise = cgstPaise + sgstPaise;
 
-    // 8. Service Charge (Dine-in only if enabled)
+    // 8. Service Charge (Dine-in only if enabled in Restaurant Settings)
     let serviceChargePaise = 0;
-    if (fulfillmentType === 'dine-in') {
-      const activeRules = await this.getActiveRules();
-      const scRule = activeRules.find((r) => r.ruleType === 'service_charge' && r.isActive);
-      if (scRule) {
-        serviceChargePaise = Math.round((taxablePaise * scRule.rate) / 100);
-      }
+    if (fulfillmentType === 'dine-in' && serviceChargePercent > 0) {
+      serviceChargePaise = Math.round((taxablePaise * serviceChargePercent) / 100);
     }
 
     // 9. Grand Total & Mathematical Roundoff
@@ -285,9 +250,10 @@ export const pricingService = {
       distanceKm,
       isFreeDelivery,
       deliveryChargeReason,
-      discount: discountPaise / 100,
-      discountPaise,
-      appliedCoupon,
+      freeDeliveryRadiusKm: freeRadiusKm,
+      extraKmDeliveryCharge: extraKmCharge,
+      discount: 0,
+      discountPaise: 0,
       taxableAmount: taxablePaise / 100,
       taxableAmountPaise: taxablePaise,
       cgst: cgstPaise / 100,

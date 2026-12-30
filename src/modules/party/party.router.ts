@@ -11,6 +11,8 @@ const superadmins = restrictTo('SUPERADMIN');
 // 1. PUBLIC ROUTES
 // ==========================================
 router.post('/', partyController.createInquiry);
+router.get('/my-inquiries', partyController.getMyInquiriesByPhone);
+router.get('/track/:id', partyController.trackInquiryById);
 
 // ==========================================
 // 2. ADMIN ROUTES

@@ -6,6 +6,7 @@ const router = Router();
 
 // Public routes (optionalAuth allows authenticated staff/admin walk-in booking when public module is paused)
 router.post('/', optionalAuth, bookingsController.createBooking);
+router.get('/my-bookings', bookingsController.getMyBookingsByPhone);
 router.get('/verify/:ref', optionalAuth, bookingsController.getBookingByRef);
 
 // Admin & Dining Floor routes

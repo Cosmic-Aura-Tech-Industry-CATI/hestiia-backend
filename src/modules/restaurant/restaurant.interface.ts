@@ -13,7 +13,12 @@ export interface RestaurantDetails {
   currency: string;
   currencySymbol: string;
   taxRatePercent: number;
+  packagingCharge?: number;
   deliveryFee: number;
+  freeDeliveryRadiusKm?: number;
+  extraKmDeliveryCharge?: number;
+  roadDistanceMultiplier?: number;
+  serviceChargePercent?: number;
   minOrderValue: number;
   orderAcceptanceEnabled: boolean;
   tableReservationEnabled: boolean;
@@ -42,7 +47,12 @@ export interface RestaurantPublicProfile {
   currency: string;
   currencySymbol: string;
   taxRatePercent: number;
+  packagingCharge?: number;
   deliveryFee: number;
+  freeDeliveryRadiusKm?: number;
+  extraKmDeliveryCharge?: number;
+  roadDistanceMultiplier?: number;
+  serviceChargePercent?: number;
   minOrderValue: number;
   orderAcceptanceEnabled: boolean;
   tableReservationEnabled: boolean;
@@ -85,7 +95,12 @@ export interface RestaurantUpdatePayload {
   currency?: string;
   currencySymbol?: string;
   taxRatePercent?: number;
+  packagingCharge?: number;
   deliveryFee?: number;
+  freeDeliveryRadiusKm?: number;
+  extraKmDeliveryCharge?: number;
+  roadDistanceMultiplier?: number;
+  serviceChargePercent?: number;
   minOrderValue?: number;
   orderAcceptanceEnabled?: boolean;
   tableReservationEnabled?: boolean;

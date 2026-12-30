@@ -41,8 +41,3 @@ export const updateFulfillment = catchAsync(async (req: Request, res: Response) 
   sendSuccess(res, { cart }, 200, 'Fulfillment preference updated.');
 });
 
-export const applyCoupon = catchAsync(async (req: Request, res: Response) => {
-  const guestId = req.guestId || (req.headers['x-guest-id'] as string);
-  const result = await cartService.applyCoupon(guestId, req.body.couponCode);
-  sendSuccess(res, result, 200, 'Promotional offer applied.');
-});

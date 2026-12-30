@@ -102,6 +102,69 @@ export const partyService = {
   },
 
   /**
+   * 1b. Public Party Inquiry Lookup by Phone Number (safe public fields only — no email/staffNotes)
+   */
+  async getInquiriesByPhone(rawPhone: string) {
+    const digits = String(rawPhone || '').replace(/\D/g, '');
+    const tail = digits.length >= 10 ? digits.slice(-10) : digits;
+    if (!tail || tail.length < 10) {
+      throw new AppError('Please enter a valid 10-digit mobile number.', 400);
+    }
+
+    const docs = await PartyInquiry.find({
+      phone: { $regex: `${escapeRegex(tail)}$` },
+    })
+      .sort({ createdAt: -1 })
+      .limit(5)
+      .lean();
+
+    return docs.map((doc: any) => {
+      const formatted = this.formatInquiry(doc);
+      return {
+        id: formatted.id,
+        customerName: formatted.customerName,
+        phone: formatted.phone,
+        eventType: formatted.eventType,
+        preferredDate: formatted.preferredDate,
+        guestCount: formatted.guestCount,
+        budgetRange: formatted.budgetRange,
+        specialRequirements: formatted.specialRequirements,
+        status: formatted.status,
+        createdAt: formatted.createdAt,
+        updatedAt: formatted.updatedAt,
+      };
+    });
+  },
+
+  /**
+   * 1c. Public Party Inquiry Lookup by ID (safe public fields only — no email/staffNotes)
+   */
+  async getPublicInquiryById(id: string) {
+    const clean = String(id || '').trim().replace(/^#/, '').trim();
+    if (!mongoose.Types.ObjectId.isValid(clean)) {
+      throw new AppError('Invalid party inquiry ID format.', 400);
+    }
+    const doc = await PartyInquiry.findById(clean).lean();
+    if (!doc) {
+      throw new AppError('Party inquiry not found.', 404);
+    }
+    const formatted = this.formatInquiry(doc);
+    return {
+      id: formatted.id,
+      customerName: formatted.customerName,
+      phone: formatted.phone,
+      eventType: formatted.eventType,
+      preferredDate: formatted.preferredDate,
+      guestCount: formatted.guestCount,
+      budgetRange: formatted.budgetRange,
+      specialRequirements: formatted.specialRequirements,
+      status: formatted.status,
+      createdAt: formatted.createdAt,
+      updatedAt: formatted.updatedAt,
+    };
+  },
+
+  /**
    * 2. Admin Inquiry Listing (Optimized query with multi-filter & pagination)
    */
   async getAdminInquiries(query: any) {

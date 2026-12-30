@@ -19,7 +19,12 @@ const ALLOWED_SETTING_KEYS = [
   'currency',
   'currencySymbol',
   'taxRatePercent',
+  'packagingCharge',
   'deliveryFee',
+  'freeDeliveryRadiusKm',
+  'extraKmDeliveryCharge',
+  'roadDistanceMultiplier',
+  'serviceChargePercent',
   'minOrderValue',
   'orderAcceptanceEnabled',
   'tableReservationEnabled',
@@ -47,7 +52,12 @@ export const settingsService = {
       timezone: s.timezone || 'Asia/Kolkata',
       currencySymbol: s.currencySymbol,
       taxRatePercent: s.taxRatePercent,
+      packagingCharge: s.packagingCharge ?? 25,
       deliveryFee: s.deliveryFee,
+      freeDeliveryRadiusKm: s.freeDeliveryRadiusKm ?? 2,
+      extraKmDeliveryCharge: s.extraKmDeliveryCharge ?? 10,
+      roadDistanceMultiplier: s.roadDistanceMultiplier ?? 1.25,
+      serviceChargePercent: s.serviceChargePercent ?? 0,
       minOrderValue: s.minOrderValue,
       orderAcceptanceEnabled: s.orderAcceptanceEnabled,
       tableReservationEnabled: s.tableReservationEnabled,
@@ -86,9 +96,23 @@ export const settingsService = {
         cleanUpdates[key] = updates[key];
       }
     }
-    if (cleanUpdates.taxRatePercent !== undefined) cleanUpdates.taxRatePercent = Number(cleanUpdates.taxRatePercent);
-    if (cleanUpdates.deliveryFee !== undefined) cleanUpdates.deliveryFee = Number(cleanUpdates.deliveryFee);
-    if (cleanUpdates.minOrderValue !== undefined) cleanUpdates.minOrderValue = Number(cleanUpdates.minOrderValue);
+    if (cleanUpdates.taxRatePercent !== undefined) cleanUpdates.taxRatePercent = Math.max(0, Number(cleanUpdates.taxRatePercent));
+    if (cleanUpdates.packagingCharge !== undefined) cleanUpdates.packagingCharge = Math.max(0, Number(cleanUpdates.packagingCharge));
+    if (cleanUpdates.deliveryFee !== undefined) cleanUpdates.deliveryFee = Math.max(0, Number(cleanUpdates.deliveryFee));
+    if (cleanUpdates.freeDeliveryRadiusKm !== undefined) {
+      cleanUpdates.freeDeliveryRadiusKm = Math.max(0, Number(cleanUpdates.freeDeliveryRadiusKm));
+    }
+    if (cleanUpdates.extraKmDeliveryCharge !== undefined) {
+      cleanUpdates.extraKmDeliveryCharge = Math.max(0, Number(cleanUpdates.extraKmDeliveryCharge));
+    }
+    if (cleanUpdates.roadDistanceMultiplier !== undefined) {
+      const m = Number(cleanUpdates.roadDistanceMultiplier);
+      cleanUpdates.roadDistanceMultiplier = Number.isFinite(m) && m >= 1 ? m : 1.25;
+    }
+    if (cleanUpdates.serviceChargePercent !== undefined) {
+      cleanUpdates.serviceChargePercent = Math.max(0, Number(cleanUpdates.serviceChargePercent));
+    }
+    if (cleanUpdates.minOrderValue !== undefined) cleanUpdates.minOrderValue = Math.max(0, Number(cleanUpdates.minOrderValue));
     if (cleanUpdates.orderAcceptanceEnabled !== undefined) {
       cleanUpdates.orderAcceptanceEnabled = Boolean(cleanUpdates.orderAcceptanceEnabled);
     }

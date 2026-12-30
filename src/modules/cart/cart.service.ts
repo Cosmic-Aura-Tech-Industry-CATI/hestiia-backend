@@ -1,63 +1,10 @@
 import mongoose from 'mongoose';
 import { Cart, type ICartDocument } from './cart.model.js';
 import { MenuItem } from '../menu/menu.model.js';
-import { Offer } from '../offers/offer.model.js';
-import { Promotion } from '../promotions/promotion.model.js';
-import { offersService } from '../offers/offers.service.js';
 import { restaurantService } from '../restaurant/restaurant.service.js';
 import { AppError } from '../../shared/utils/appError.js';
 import { escapeRegex } from '../../shared/utils/index.js';
 import type { ICartItem } from './cart.interface.js';
-
-async function resolveDiscountPaiseForCart(
-  cleanCode: string,
-  subtotalPaise: number,
-  fulfillmentType: string,
-  throwOnInvalid: boolean
-): Promise<number> {
-  if (!cleanCode || subtotalPaise <= 0) return 0;
-
-  let offerExists = false;
-  if (mongoose.connection.readyState === 1) {
-    offerExists = Boolean(await Offer.exists({ code: cleanCode }));
-  }
-
-  try {
-    const offerResult = await offersService.validateAndCalculateDiscount(
-      cleanCode,
-      subtotalPaise,
-      fulfillmentType
-    );
-    return offerResult.discountPaise;
-  } catch (err: any) {
-    // If coupon exists in Offer collection, preserve its real validation error (expired / min order / usage limit)
-    if (offerExists) {
-      if (throwOnInvalid) throw err;
-      return 0;
-    }
-
-    const escaped = escapeRegex(cleanCode);
-    const promo = await Promotion.findOne({
-      $or: [
-        { badge: { $regex: new RegExp(`^${escaped}$`, 'i') } },
-        { title: { $regex: new RegExp(`^${escaped}$`, 'i') } },
-      ],
-      isActive: true,
-    }).lean();
-
-    if (promo && promo.originalPrice && promo.originalPrice > promo.price) {
-      return Math.min(subtotalPaise, Math.round((promo.originalPrice - promo.price) * 100));
-    }
-    if (cleanCode === 'WELCOME10') {
-      return Math.round((subtotalPaise * 10) / 100);
-    }
-
-    if (throwOnInvalid) {
-      throw new AppError(err?.message || `Coupon code '${cleanCode}' is invalid or expired.`, 400);
-    }
-    return 0;
-  }
-}
 
 export const cartService = {
   async getStatus() {
@@ -130,21 +77,9 @@ export const cartService = {
     cart.deliveryInPaise = deliveryInPaise;
     cart.deliveryCharge = deliveryInPaise / 100;
 
-    // Revalidate coupon whenever cart contents or fulfillment change
-    let discountInPaise = 0;
-    if (cart.appliedCoupon) {
-      discountInPaise = await resolveDiscountPaiseForCart(
-        cart.appliedCoupon,
-        calculatedSubtotalPaise,
-        cart.fulfillmentType,
-        false
-      );
-      if (discountInPaise === 0) {
-        cart.appliedCoupon = '';
-      }
-    }
-    cart.discountInPaise = discountInPaise;
-    cart.discountAmount = discountInPaise / 100;
+    const discountInPaise = 0;
+    cart.discountInPaise = 0;
+    cart.discountAmount = 0;
 
     // Reset tax calculation on discounted taxable subtotal (excluding MRP items)
     const taxablePaise = Math.max(0, taxableItemsSubtotalPaise - discountInPaise);
@@ -408,7 +343,6 @@ export const cartService = {
     }
 
     cart.items = [];
-    cart.appliedCoupon = '';
     cart.discountAmount = 0;
     cart.discountInPaise = 0;
 
@@ -439,46 +373,6 @@ export const cartService = {
     await cart.save();
 
     return cart.toJSON();
-  },
-
-  /**
-   * 7. Apply Promotional Coupon / Bundle
-   */
-  async applyCoupon(guestId: string, couponCode: string): Promise<any> {
-    if (!couponCode || couponCode.trim() === '') {
-      throw new AppError('Coupon code is required.', 400);
-    }
-
-    const cleanCode = couponCode.trim().toUpperCase();
-    const cart = await Cart.findOne({ guestId });
-    if (!cart) {
-      throw new AppError('Cart not found.', 404);
-    }
-
-    if (cart.items.length === 0) {
-      throw new AppError('Your tray is empty. Add dishes before applying promotional offers.', 400);
-    }
-
-    const discountPaise = await resolveDiscountPaiseForCart(
-      cleanCode,
-      cart.subtotalInPaise,
-      cart.fulfillmentType,
-      true
-    );
-
-    cart.appliedCoupon = cleanCode;
-    cart.discountInPaise = discountPaise;
-    cart.discountAmount = discountPaise / 100;
-
-    await this.recalculateCartTotals(cart);
-    await cart.save();
-
-    return {
-      success: true,
-      appliedCoupon: cleanCode,
-      discountAmount: cart.discountAmount,
-      cart: cart.toJSON(),
-    };
   },
 };
 
