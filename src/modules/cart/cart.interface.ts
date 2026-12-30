@@ -28,7 +28,6 @@ export interface ICart {
   discountInPaise: number;
   grandTotal: number;
   grandTotalInPaise: number;
-  appliedCoupon?: string;
   expiresAt: Date;
   createdAt?: Date;
   updatedAt?: Date;

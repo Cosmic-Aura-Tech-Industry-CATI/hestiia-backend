@@ -35,6 +35,16 @@ export const getBookingByRef = catchAsync(async (req: Request, res: Response) =>
   });
 });
 
+export const getMyBookingsByPhone = catchAsync(async (req: Request, res: Response) => {
+  const phone = typeof req.query.phone === 'string' ? req.query.phone : '';
+  const bookings = await bookingsService.getBookingsByPhone(phone);
+  res.status(200).json({
+    success: true,
+    count: bookings.length,
+    bookings,
+  });
+});
+
 export const getAdminBookings = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
   const result = await bookingsService.getAdminBookings(req.query);
   res.status(200).json({ success: true, ...result });

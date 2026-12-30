@@ -14,6 +14,5 @@ cartRouter.patch('/items/:dishId', cartController.updateItem);
 cartRouter.delete('/items/:dishId', cartController.removeItem);
 cartRouter.delete('/', cartController.clearCart);
 cartRouter.patch('/fulfillment', cartController.updateFulfillment);
-cartRouter.post('/coupon', cartController.applyCoupon);
 
 export default cartRouter;

@@ -14,8 +14,6 @@ import { cartRouter } from '../../modules/cart/index.js';
 import { customerGalleryRouter } from '../../modules/gallery/gallery.router.js';
 import { contactRouter } from '../../modules/contact/index.js';
 import { deliveryRouter } from '../../modules/delivery/index.js';
-import { loyaltyRouter } from '../../modules/loyalty/index.js';
-import { offersRouter } from '../../modules/offers/index.js';
 import { pricingRouter } from '../../modules/pricing/index.js';
 import { tablesRouter } from '../../modules/tables/index.js';
 import { optionalAuth, AuthenticatedRequest } from '../../shared/middlewares/auth.middleware.js';
@@ -156,13 +154,7 @@ router.use('/contact', contactRouter);
 // 13. Delivery Tracking & Serviceability
 router.use('/delivery', deliveryRouter);
 
-// 14. Loyalty Dining Club & Rewards
-router.use('/loyalty', loyaltyRouter);
-
-// 15. Promotional Offers & Coupons
-router.use('/offers', offersRouter);
-
-// 16. Dynamic Pricing, Surcharges & Bill Quotations
+// 14. Dynamic Pricing, Surcharges & Bill Quotations
 router.use('/pricing', pricingRouter);
 
 export default router;

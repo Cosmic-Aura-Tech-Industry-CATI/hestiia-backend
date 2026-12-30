@@ -15,7 +15,12 @@ export interface ISettingDocument extends mongoose.Document {
   currency: string;
   currencySymbol: string;
   taxRatePercent: number;
+  packagingCharge: number;
   deliveryFee: number;
+  freeDeliveryRadiusKm: number;
+  extraKmDeliveryCharge: number;
+  roadDistanceMultiplier: number;
+  serviceChargePercent: number;
   minOrderValue: number;
   orderAcceptanceEnabled: boolean;
   tableReservationEnabled: boolean;
@@ -64,7 +69,12 @@ const settingSchema = new Schema<ISettingDocument>(
     currency: { type: String, default: 'INR' },
     currencySymbol: { type: String, default: '₹' },
     taxRatePercent: { type: Number, default: 5 },
+    packagingCharge: { type: Number, default: 25 },
     deliveryFee: { type: Number, default: 40 },
+    freeDeliveryRadiusKm: { type: Number, default: 2 },
+    extraKmDeliveryCharge: { type: Number, default: 10 },
+    roadDistanceMultiplier: { type: Number, default: 1.25 },
+    serviceChargePercent: { type: Number, default: 0 },
     minOrderValue: { type: Number, default: 299 },
     orderAcceptanceEnabled: { type: Boolean, default: true },
     tableReservationEnabled: { type: Boolean, default: true },
