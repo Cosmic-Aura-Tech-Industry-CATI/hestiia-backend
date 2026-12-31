@@ -1,7 +1,12 @@
 import mongoose from 'mongoose';
+import { EventEmitter } from 'events';
 import { Notification } from './notification.model.js';
 import { broadcast } from '../../sockets/socketServer.js';
 import { AppError } from '../../shared/utils/appError.js';
+
+// In-process real-time bus for Server-Sent Events (GET /api/v1/notifications/stream)
+export const notificationStreamEmitter = new EventEmitter();
+notificationStreamEmitter.setMaxListeners(200);
 import {
   ALLOWED_NOTIFICATION_CATEGORIES,
   type INotificationItem,
@@ -315,7 +320,7 @@ export const notificationsService = {
    */
   async createNotification(dto: CreateNotificationDTO): Promise<INotificationItem> {
     if (dto.recipientType === 'customer') {
-      throw new AppError('Notifications are strictly restricted to customer orders and inquiries for Admin/Staff.', 400);
+      throw new AppError('Notifications are strictly restricted to customer orders and inquiries for Owner/Manager.', 400);
     }
 
     const category = resolveAllowedCategory(dto.category, dto.metadata);
@@ -363,7 +368,8 @@ export const notificationsService = {
       inMemoryNotifications.unshift(created);
     }
 
-    // Broadcast live notification event strictly to permitted operational rooms
+    // Broadcast live notification event strictly to permitted operational rooms (Socket.IO + SSE)
+    notificationStreamEmitter.emit('notification:new', created);
     if (recipientType === 'admin') {
       broadcast('room:admin:overview', 'notification:new', created);
     } else if (recipientType === 'staff') {
@@ -536,6 +542,45 @@ export const notificationsService = {
     }
 
     return { modifiedCount };
+  },
+
+  async deleteNotification(id: string, allowedRecipientTypes: NotificationRecipientType[] = DEFAULT_OPS_RECIPIENTS) {
+    if (mongoose.connection.readyState === 1 && mongoose.Types.ObjectId.isValid(id)) {
+      const deleted = await Notification.findOneAndDelete({
+        _id: id,
+        recipientType: { $in: allowedRecipientTypes },
+      }).lean();
+      if (!deleted) {
+        throw new AppError('Notification not found.', 404);
+      }
+      return { id };
+    }
+    const idx = inMemoryNotifications.findIndex(
+      (n) => n.id === id && allowedRecipientTypes.includes(n.recipientType)
+    );
+    if (idx === -1) {
+      throw new AppError('Notification not found.', 404);
+    }
+    inMemoryNotifications.splice(idx, 1);
+    return { id };
+  },
+
+  async clearReadNotifications(allowedRecipientTypes: NotificationRecipientType[] = DEFAULT_OPS_RECIPIENTS) {
+    let deletedCount = 0;
+    if (mongoose.connection.readyState === 1) {
+      const res = await Notification.deleteMany({
+        isRead: true,
+        recipientType: { $in: allowedRecipientTypes },
+      });
+      deletedCount = res.deletedCount || 0;
+    } else {
+      const before = inMemoryNotifications.length;
+      inMemoryNotifications = inMemoryNotifications.filter(
+        (n) => !(n.isRead && allowedRecipientTypes.includes(n.recipientType))
+      );
+      deletedCount = before - inMemoryNotifications.length;
+    }
+    return { deletedCount };
   },
 
   async getStatus() {
