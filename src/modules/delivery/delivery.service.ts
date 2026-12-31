@@ -147,9 +147,6 @@ export const deliveryService = {
       throw new NotFoundError(`Order #${cleanOrderNumber} not found`);
     }
     const statusLower = String(orderDoc.orderStatus || '').toLowerCase();
-    if (statusLower === 'pending') {
-      throw new BadRequestError('Please confirm the order before assigning a delivery rider.');
-    }
     if (statusLower === 'cancelled' || statusLower === 'completed') {
       throw new BadRequestError(`Cannot assign a delivery rider to a ${statusLower} order.`);
     }
@@ -359,6 +356,15 @@ export const deliveryService = {
     let updatedDoc: any = null;
     if (mongoose.connection.readyState === 1) {
       try {
+        const existingDispatch = await DeliveryAssignment.findOne({ orderNumber: cleanOrderNumber })
+          .select('trackingStatus')
+          .lean();
+        if (existingDispatch && ['delivered', 'cancelled'].includes(existingDispatch.trackingStatus)) {
+          throw new BadRequestError(
+            `Order ${cleanOrderNumber} is already ${existingDispatch.trackingStatus} and its delivery status cannot be changed.`
+          );
+        }
+
         updatedDoc = await DeliveryAssignment.findOneAndUpdate(
           { orderNumber: cleanOrderNumber },
           { $set: updateFields },
@@ -605,9 +611,31 @@ export const deliveryService = {
           ]),
         ]);
 
+        const orderNumbers = (rawDeliveries || []).map((d: any) => d?.orderNumber).filter(Boolean);
+        const orderPaymentMap = new Map<string, { paymentStatus?: string; paymentMethod?: string }>();
+        if (orderNumbers.length > 0) {
+          const matchedOrders = await Order.find({ orderNumber: { $in: orderNumbers } })
+            .select('orderNumber paymentStatus paymentMethod')
+            .lean();
+          for (const o of matchedOrders as any[]) {
+            if (o.orderNumber) {
+              orderPaymentMap.set(o.orderNumber, {
+                paymentStatus: o.paymentStatus,
+                paymentMethod: o.paymentMethod,
+              });
+            }
+          }
+        }
+
         const deliveries = (rawDeliveries || []).map((d: any) => {
           const { otp: _otp, __v: _v, _id, ...rest } = d || {};
-          return { ...rest, id: _id ? String(_id) : rest.id };
+          const payInfo = orderPaymentMap.get(rest.orderNumber);
+          return {
+            ...rest,
+            id: _id ? String(_id) : rest.id,
+            paymentStatus: payInfo?.paymentStatus,
+            paymentMethod: payInfo?.paymentMethod,
+          };
         });
         const countMap: Record<string, number> = {};
         let globalTotal = 0;
@@ -765,26 +793,68 @@ export const deliveryService = {
   },
 
   /**
-   * List saved delivery riders
+   * List saved delivery riders enriched with live activeCount & deliveredCount stats
    */
-  async getRiders(): Promise<IDeliveryRider[]> {
+  async getRiders(): Promise<any[]> {
+    const normalizeLast10 = (p?: string) => String(p || '').replace(/\D/g, '').slice(-10);
+
     if (mongoose.connection.readyState === 1) {
-      const docs = await DeliveryRider.find({}).sort({ createdAt: -1 }).lean();
-      return docs.map((doc: any) => ({
-        id: doc._id ? String(doc._id) : doc.id,
-        name: doc.name,
-        phone: doc.phone,
-        vehicleNumber: doc.vehicleNumber || '',
-        isActive: doc.isActive ?? true,
-        createdAt: doc.createdAt,
-        updatedAt: doc.updatedAt,
-      }));
+      const [docs, riderStats] = await Promise.all([
+        DeliveryRider.find({}).sort({ createdAt: -1 }).lean(),
+        DeliveryAssignment.aggregate([
+          {
+            $group: {
+              _id: { phone: '$riderPhone', status: '$trackingStatus' },
+              count: { $sum: 1 },
+            },
+          },
+        ]),
+      ]);
+
+      const statsMap = new Map<string, { activeCount: number; deliveredCount: number }>();
+      for (const row of riderStats || []) {
+        const key = normalizeLast10(row._id?.phone);
+        if (!key) continue;
+        const entry = statsMap.get(key) || { activeCount: 0, deliveredCount: 0 };
+        const st = row._id?.status;
+        if (st === 'delivered') {
+          entry.deliveredCount += row.count;
+        } else if (['assigned', 'picked_up', 'on_the_way'].includes(st)) {
+          entry.activeCount += row.count;
+        }
+        statsMap.set(key, entry);
+      }
+
+      return docs.map((doc: any) => {
+        const stats = statsMap.get(normalizeLast10(doc.phone)) || { activeCount: 0, deliveredCount: 0 };
+        return {
+          id: doc._id ? String(doc._id) : doc.id,
+          name: doc.name,
+          phone: doc.phone,
+          vehicleNumber: doc.vehicleNumber || '',
+          isActive: doc.isActive ?? true,
+          activeCount: stats.activeCount,
+          deliveredCount: stats.deliveredCount,
+          createdAt: doc.createdAt,
+          updatedAt: doc.updatedAt,
+        };
+      });
     }
-    return [...fallbackRidersStore];
+    return fallbackRidersStore.map((r) => {
+      const key = normalizeLast10(r.phone);
+      let activeCount = 0;
+      let deliveredCount = 0;
+      for (const d of fallbackDeliveriesStore) {
+        if (normalizeLast10(d.riderPhone) !== key) continue;
+        if (d.trackingStatus === 'delivered') deliveredCount += 1;
+        else if (['assigned', 'picked_up', 'on_the_way'].includes(d.trackingStatus)) activeCount += 1;
+      }
+      return { ...r, activeCount, deliveredCount };
+    });
   },
 
   /**
-   * Save a delivery rider to the backend roster
+   * Save a delivery rider to the backend roster (enforces 10-digit Indian phone & duplicate guard)
    */
   async createRider(riderData: {
     name: string;
@@ -792,20 +862,23 @@ export const deliveryService = {
     vehicleNumber?: string;
   }): Promise<IDeliveryRider> {
     const name = String(riderData?.name || '').trim();
-    const phone = String(riderData?.phone || '').trim();
+    const rawDigits = String(riderData?.phone || '').replace(/\D/g, '');
+    const phone = rawDigits.length > 10 ? rawDigits.slice(-10) : rawDigits;
     const vehicleNumber = String(riderData?.vehicleNumber || '').trim().toUpperCase();
 
     if (!name) {
       throw new BadRequestError('Rider name is required');
     }
-    if (!phone) {
-      throw new BadRequestError('Rider phone is required');
+    if (!/^[6-9]\d{9}$/.test(phone)) {
+      throw new BadRequestError('Please enter a valid 10-digit Indian mobile number for the rider.');
     }
 
     if (mongoose.connection.readyState === 1) {
-      const existing = await DeliveryRider.findOne({ phone }).lean();
+      const existing = await DeliveryRider.findOne({
+        phone: { $regex: `${phone}$` },
+      }).lean();
       if (existing) {
-        throw new BadRequestError(`A rider with phone ${phone} already exists.`);
+        throw new BadRequestError(`A rider with phone ${phone} is already saved.`);
       }
       const created = await DeliveryRider.create({
         name,

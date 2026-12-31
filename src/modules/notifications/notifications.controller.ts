@@ -1,7 +1,7 @@
 import { Request, Response } from 'express';
 import { catchAsync } from '../../shared/utils/catchAsync.js';
 import { sendSuccess, sendCreated } from '../../shared/responses/index.js';
-import { notificationsService } from './notifications.service.js';
+import { notificationsService, notificationStreamEmitter } from './notifications.service.js';
 import type { AuthenticatedRequest } from '../../shared/middlewares/auth.middleware.js';
 import type { NotificationRecipientType } from './notifications.interface.js';
 
@@ -46,6 +46,50 @@ export const markAllAsRead = catchAsync(async (req: AuthenticatedRequest, res: R
   const allowedRecipients = getAllowedRecipientTypes(req.user?.role, requestedType);
   const result = await notificationsService.markAllAsRead(recipientId, allowedRecipients);
   sendSuccess(res, result, 200, `${result.modifiedCount} notifications marked as read`);
+});
+
+export const streamNotifications = (req: AuthenticatedRequest, res: Response) => {
+  const allowedRecipients = getAllowedRecipientTypes(req.user?.role);
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  res.write(': connected\n\n');
+
+  const onNewNotification = (payload: any) => {
+    if (!payload) return;
+    if (!allowedRecipients.includes(payload.recipientType)) return;
+    res.write(`event: notification\ndata: ${JSON.stringify(payload)}\n\n`);
+  };
+
+  notificationStreamEmitter.on('notification:new', onNewNotification);
+
+  // Keep proxy/load-balancer connections open with periodic ping
+  const heartbeat = setInterval(() => {
+    res.write(': ping\n\n');
+  }, 25_000);
+
+  req.on('close', () => {
+    clearInterval(heartbeat);
+    notificationStreamEmitter.off('notification:new', onNewNotification);
+    res.end();
+  });
+};
+
+export const deleteNotification = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
+  const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+  const allowedRecipients = getAllowedRecipientTypes(req.user?.role);
+  const result = await notificationsService.deleteNotification(id, allowedRecipients);
+  sendSuccess(res, result, 200, 'Notification deleted successfully');
+});
+
+export const clearReadNotifications = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
+  const allowedRecipients = getAllowedRecipientTypes(req.user?.role);
+  const result = await notificationsService.clearReadNotifications(allowedRecipients);
+  sendSuccess(res, result, 200, `${result.deletedCount} read notification(s) cleared`);
 });
 
 export const getStatus = catchAsync(async (_req: Request, res: Response) => {

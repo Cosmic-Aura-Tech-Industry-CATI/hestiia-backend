@@ -16,7 +16,8 @@ if (isProd && (!process.env.JWT_SECRET || !process.env.ADMIN_SETUP_SECRET)) {
 export const JWT_SECRET = process.env.JWT_SECRET || (isProd ? '' : 'dev_only_hestiia_jwt_secret_change_in_env');
 export const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || process.env.JWT_EXPIRE || '7d';
 export const JWT_ACCESS_SECRET = process.env.JWT_ACCESS_SECRET || JWT_SECRET;
-export const JWT_ACCESS_EXPIRES_IN = process.env.JWT_ACCESS_EXPIRES_IN || '15m';
+// 2h default access token avoids frequent 15m refresh clashes across tabs/devices
+export const JWT_ACCESS_EXPIRES_IN = process.env.JWT_ACCESS_EXPIRES_IN || '2h';
 export const JWT_REFRESH_SECRET = process.env.JWT_REFRESH_SECRET || `${JWT_SECRET}_refresh_key`;
 export const JWT_REFRESH_EXPIRES_IN = process.env.JWT_REFRESH_EXPIRES_IN || '7d';
 
